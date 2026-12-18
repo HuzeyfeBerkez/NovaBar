@@ -37,6 +37,8 @@ public partial class GlassContextMenuWindow : Window
     private readonly TaskbarConfig _cfg;
     private bool _isClosing;
 
+    public static bool IsAnyOpen => _activeInstance != null && _activeInstance.IsVisible;
+
     private GlassContextMenuWindow(TaskbarConfig cfg, IEnumerable<GlassMenuItemEntry> entries)
     {
         InitializeComponent();

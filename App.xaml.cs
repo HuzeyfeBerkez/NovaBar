@@ -139,7 +139,8 @@ public partial class App : Application
     }
 
     private bool HasAnyFlyoutOpen()
-        => (_controlCenterWindow?.IsVisible == true) ||
+        => GlassContextMenuWindow.IsAnyOpen ||
+           (_controlCenterWindow?.IsVisible == true) ||
            (_volumeFlyoutWindow?.IsVisible == true) ||
            (_networkFlyoutWindow?.IsVisible == true) ||
            (_trayFlyoutWindow?.IsVisible == true) ||

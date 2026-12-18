@@ -162,21 +162,44 @@ public sealed class ConfigService : IDisposable
             if (!Directory.Exists(pinnedDir)) return false;
 
             var winPins = new List<PinnedAppEntry>();
+            string windowsExplorerExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+
             foreach (string lnk in Directory.GetFiles(pinnedDir, "*.lnk").OrderBy(f => File.GetCreationTimeUtc(f)))
             {
+                string lnkName = Path.GetFileNameWithoutExtension(lnk);
                 var resolved = ShellShortcutResolver.ResolveShortcut(lnk);
-                if (resolved == null) continue;
-                string target = resolved.Value.TargetPath;
-                if (!File.Exists(target)) continue;
+
+                string target = resolved?.TargetPath ?? string.Empty;
+                string args = resolved?.Arguments ?? string.Empty;
+                string workDir = resolved?.WorkingDirectory ?? string.Empty;
+
+                // Special case: Windows "File Explorer.lnk" uses a Shell PIDL with empty GetPath()
+                if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
+                {
+                    if (lnkName.Equals("File Explorer", StringComparison.OrdinalIgnoreCase) ||
+                        lnkName.Equals("Dosya Gezgini", StringComparison.OrdinalIgnoreCase) ||
+                        lnkName.Equals("Windows Explorer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = windowsExplorerExe;
+                        lnkName = "Dosya Gezgini";
+                    }
+                    else
+                    {
+                        // Store / UWP / Shell namespace shortcut: keep the .lnk itself so it pins, extracts icon, and launches cleanly!
+                        target = lnk;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(target) || !File.Exists(target)) continue;
                 if (winPins.Any(p => p.ExecutablePath.Equals(target, StringComparison.OrdinalIgnoreCase)))
                     continue;
 
                 winPins.Add(new PinnedAppEntry
                 {
-                    Name = Path.GetFileNameWithoutExtension(lnk),
+                    Name = lnkName,
                     ExecutablePath = target,
-                    Arguments = resolved.Value.Arguments,
-                    WorkingDirectory = resolved.Value.WorkingDirectory,
+                    Arguments = args,
+                    WorkingDirectory = workDir,
                     FromWindowsSync = true
                 });
             }
