@@ -1,0 +1,17 @@
+# Build outputs
+bin/
+obj/
+publish/
+
+# Visual Studio / IDE
+.vs/
+*.user
+*.suo
+*.cache
+.idea/
+.vscode/
+
+# OS & Logs
+Thumbs.db
+Desktop.ini
+*.log

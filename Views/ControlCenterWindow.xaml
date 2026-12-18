@@ -1,0 +1,353 @@
+<Window x:Class="NovaBar.Views.ControlCenterWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NovaBar Kontrol Merkezi"
+        Width="372"
+        SizeToContent="Height"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        RenderOptions.BitmapScalingMode="HighQuality"
+        Deactivated="Window_Deactivated"
+        KeyDown="Window_KeyDown">
+
+    <Window.Resources>
+        <!-- Sleek iOS-style Liquid Glass Slider -->
+        <Style x:Key="GlassSlider" TargetType="Slider">
+            <Setter Property="Height" Value="26" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center">
+                            <Border Height="12"
+                                    CornerRadius="6"
+                                    Background="#22FFFFFF"
+                                    BorderBrush="#24FFFFFF"
+                                    BorderThickness="1" />
+                            <Track x:Name="PART_Track">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" IsTabStop="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="12" CornerRadius="6,0,0,6" Background="{DynamicResource ControlAccentBrush}" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" IsTabStop="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="12" Background="Transparent" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Width="18" Height="18">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border Background="#F8FAFF"
+                                                        CornerRadius="9"
+                                                        BorderBrush="#55000000"
+                                                        BorderThickness="1">
+                                                    <Border.Effect>
+                                                        <DropShadowEffect BlurRadius="6" ShadowDepth="1" Opacity="0.35" />
+                                                    </Border.Effect>
+                                                </Border>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="10">
+        <Border x:Name="PanelBorder"
+                CornerRadius="22"
+                BorderThickness="1"
+                RenderTransformOrigin="0.5,0.85">
+            <Border.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="PanelScale" ScaleX="1" ScaleY="1" />
+                    <TranslateTransform x:Name="PanelTranslate" Y="0" />
+                </TransformGroup>
+            </Border.RenderTransform>
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="26" ShadowDepth="6" Opacity="0.38" Color="#000000" />
+            </Border.Effect>
+
+            <Grid>
+                <!-- Subtle Liquid Glass top sheen overlay -->
+                <Border x:Name="SheenOverlay"
+                        CornerRadius="21"
+                        IsHitTestVisible="False" />
+
+                <StackPanel Margin="14">
+
+                    <!-- ROW 1: Connectivity + Now Playing Media (iOS Control Center style) -->
+                    <Grid x:Name="RowTopCards" Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="ColConn" Width="*" />
+                            <ColumnDefinition x:Name="ColTopGap" Width="10" />
+                            <ColumnDefinition x:Name="ColMedia" Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Left Card: Connectivity (Wi-Fi, Bluetooth, Dark Mode) -->
+                        <Border x:Name="CardConnectivity" Grid.Column="0" CornerRadius="16" BorderThickness="1" Padding="10">
+                            <StackPanel>
+                                <!-- Bluetooth -->
+                                <Border x:Name="TileBluetooth"
+                                        CornerRadius="11"
+                                        Padding="7,6"
+                                        Margin="0,0,0,6"
+                                        Cursor="Hand"
+                                        MouseLeftButtonUp="TileBluetooth_Click"
+                                        MouseRightButtonUp="TileBluetooth_RightClick"
+                                        ToolTip="Sol tık: Bluetooth Aç/Kapat | Sağ tık: Bluetooth Ayarları">
+                                    <DockPanel>
+                                        <Border x:Name="IconBgBluetooth" Width="28" Height="28" CornerRadius="14" DockPanel.Dock="Left" Margin="0,0,8,0">
+                                            <TextBlock x:Name="IconBluetooth" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE702;" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="LblBluetooth" Text="Bluetooth" FontSize="12" FontWeight="SemiBold" />
+                                            <TextBlock x:Name="SubBluetooth" Text="Kontrol..." FontSize="10.5" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- Wi-Fi / Network -->
+                                <Border x:Name="TileWifi"
+                                        CornerRadius="11"
+                                        Padding="7,6"
+                                        Margin="0,0,0,6"
+                                        Cursor="Hand"
+                                        MouseLeftButtonUp="TileWifi_Click"
+                                        MouseRightButtonUp="TileWifi_RightClick"
+                                        ToolTip="Sol tık: Wi-Fi Aç/Kapat | Sağ tık: Ağ Ayarları">
+                                    <DockPanel>
+                                        <Border x:Name="IconBgWifi" Width="28" Height="28" CornerRadius="14" DockPanel.Dock="Left" Margin="0,0,8,0">
+                                            <TextBlock x:Name="IconWifi" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE701;" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="LblWifi" Text="Wi-Fi / Ağ" FontSize="12" FontWeight="SemiBold" />
+                                            <TextBlock x:Name="SubWifi" Text="Bağlı" FontSize="10.5" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- Windows Dark Mode -->
+                                <Border x:Name="TileDarkMode"
+                                        CornerRadius="11"
+                                        Padding="7,6"
+                                        Cursor="Hand"
+                                        MouseLeftButtonUp="TileDarkMode_Click"
+                                        ToolTip="Windows Koyu / Açık Mod Değiştir">
+                                    <DockPanel>
+                                        <Border x:Name="IconBgDarkMode" Width="28" Height="28" CornerRadius="14" DockPanel.Dock="Left" Margin="0,0,8,0">
+                                            <TextBlock x:Name="IconDarkMode" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE708;" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="LblDarkMode" Text="Koyu Mod" FontSize="12" FontWeight="SemiBold" />
+                                            <TextBlock x:Name="SubDarkMode" Text="Açık" FontSize="10.5" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Right Card: Now Playing Media (SMTC) -->
+                        <Border x:Name="CardMedia" Grid.Column="2" CornerRadius="16" BorderThickness="1" Padding="11">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                                    <Border x:Name="AlbumArtBorder"
+                                            Width="44" Height="44"
+                                            CornerRadius="10"
+                                            Background="#24FFFFFF"
+                                            ClipToBounds="True"
+                                            DockPanel.Dock="Left">
+                                        <Grid>
+                                            <TextBlock x:Name="MediaFallbackGlyph"
+                                                       FontFamily="Segoe MDL2 Assets"
+                                                       Text="&#xE8D6;"
+                                                       FontSize="18"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       Opacity="0.7" />
+                                            <Image x:Name="ImgAlbumArt" Stretch="UniformToFill" />
+                                        </Grid>
+                                    </Border>
+                                    <TextBlock x:Name="TxtMediaSource"
+                                               DockPanel.Dock="Right"
+                                               HorizontalAlignment="Right"
+                                               VerticalAlignment="Top"
+                                               FontSize="10"
+                                               FontWeight="SemiBold"
+                                               Opacity="0.75"
+                                               Text="Medya" />
+                                </DockPanel>
+
+                                <StackPanel Grid.Row="1" VerticalAlignment="Center" Margin="0,2,0,8">
+                                    <TextBlock x:Name="TxtMediaTitle"
+                                               Text="Medya çalmıyor"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock x:Name="TxtMediaArtist"
+                                               Text="Spotify / YouTube"
+                                               FontSize="11"
+                                               TextTrimming="CharacterEllipsis"
+                                               Margin="0,2,0,0" />
+                                </StackPanel>
+
+                                <UniformGrid Grid.Row="2" Columns="3">
+                                    <Border x:Name="BtnMediaPrev" Height="30" CornerRadius="9" Cursor="Hand" Background="Transparent" MouseLeftButtonUp="BtnMediaPrev_Click">
+                                        <TextBlock x:Name="GlyphPrev" FontFamily="Segoe MDL2 Assets" Text="&#xE892;" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Border x:Name="BtnMediaPlay" Height="30" CornerRadius="9" Cursor="Hand" Background="#28FFFFFF" MouseLeftButtonUp="BtnMediaPlay_Click">
+                                        <TextBlock x:Name="GlyphPlay" FontFamily="Segoe MDL2 Assets" Text="&#xE768;" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Border x:Name="BtnMediaNext" Height="30" CornerRadius="9" Cursor="Hand" Background="Transparent" MouseLeftButtonUp="BtnMediaNext_Click">
+                                        <TextBlock x:Name="GlyphNext" FontFamily="Segoe MDL2 Assets" Text="&#xE893;" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </UniformGrid>
+                            </Grid>
+                        </Border>
+                    </Grid>
+
+                    <!-- ROW 2: Quick Action Toggles (Keep Awake, Auto-Hide, Screenshot) -->
+                    <UniformGrid x:Name="RowQuickActions" Columns="3" Margin="0,0,0,10">
+                        <Border x:Name="TileKeepAwake" CornerRadius="14" BorderThickness="1" Padding="8,9" Margin="0,0,5,0" Cursor="Hand" MouseLeftButtonUp="TileKeepAwake_Click" ToolTip="Ekranın ve sistemin uykuya geçmesini engeller">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock x:Name="GlyphKeepAwake" FontFamily="Segoe MDL2 Assets" Text="&#xE706;" FontSize="15" HorizontalAlignment="Center" Margin="0,0,0,4" />
+                                <TextBlock x:Name="LblKeepAwake" Text="Uyanık Tut" FontSize="11" FontWeight="Medium" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="TileAutoHide" CornerRadius="14" BorderThickness="1" Padding="8,9" Margin="2.5,0,2.5,0" Cursor="Hand" MouseLeftButtonUp="TileAutoHide_Click" ToolTip="Görev çubuğu otomatik gizlemeyi aç/kapat">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock x:Name="GlyphAutoHide" FontFamily="Segoe MDL2 Assets" Text="&#xE740;" FontSize="15" HorizontalAlignment="Center" Margin="0,0,0,4" />
+                                <TextBlock x:Name="LblAutoHide" Text="Oto Gizle" FontSize="11" FontWeight="Medium" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="TileScreenshot" CornerRadius="14" BorderThickness="1" Padding="8,9" Margin="5,0,0,0" Cursor="Hand" MouseLeftButtonUp="TileScreenshot_Click" ToolTip="Ekran Alıntısı Aracı (Win+Shift+S)">
+                            <StackPanel HorizontalAlignment="Center">
+                                <TextBlock x:Name="GlyphScreenshot" FontFamily="Segoe MDL2 Assets" Text="&#xE722;" FontSize="15" HorizontalAlignment="Center" Margin="0,0,0,4" />
+                                <TextBlock x:Name="LblScreenshot" Text="Ekran Al" FontSize="11" FontWeight="Medium" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+                    </UniformGrid>
+
+                    <!-- ROW 3: Volume & Brightness Pill Sliders -->
+                    <Border x:Name="CardSliders" CornerRadius="16" BorderThickness="1" Padding="12,10" Margin="0,0,0,10">
+                        <StackPanel>
+                            <!-- Master Volume -->
+                            <StackPanel x:Name="VolumeSection">
+                                <DockPanel Margin="0,0,0,4">
+                                    <TextBlock x:Name="LblVolTitle" Text="Ses Düzeyi" FontSize="11.5" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="TxtVolPercent" DockPanel.Dock="Right" HorizontalAlignment="Right" Text="50%" FontSize="11.5" />
+                                </DockPanel>
+                                <DockPanel Margin="0,0,0,4">
+                                    <Border x:Name="BtnMuteToggle" Width="28" Height="28" CornerRadius="14" Background="#20FFFFFF" DockPanel.Dock="Left" Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonUp="BtnMuteToggle_Click" ToolTip="Sesi Kapat / Aç">
+                                        <TextBlock x:Name="GlyphVol" FontFamily="Segoe MDL2 Assets" Text="&#xE767;" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Slider x:Name="SliderVolume" Style="{StaticResource GlassSlider}" Minimum="0" Maximum="100" ValueChanged="SliderVolume_ValueChanged" />
+                                </DockPanel>
+                            </StackPanel>
+
+                            <!-- Monitor Brightness (auto-visible when DDC/CI supported) -->
+                            <StackPanel x:Name="BrightnessSection" Margin="0,6,0,0">
+                                <DockPanel Margin="0,0,0,4">
+                                    <TextBlock x:Name="LblBrightTitle" Text="Ekran Parlaklığı" FontSize="11.5" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="TxtBrightPercent" DockPanel.Dock="Right" HorizontalAlignment="Right" Text="75%" FontSize="11.5" />
+                                </DockPanel>
+                                <DockPanel>
+                                    <Border Width="28" Height="28" CornerRadius="14" Background="#20FFFFFF" DockPanel.Dock="Left" Margin="0,0,8,0">
+                                        <TextBlock x:Name="GlyphBright" FontFamily="Segoe MDL2 Assets" Text="&#xE706;" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <Slider x:Name="SliderBrightness" Style="{StaticResource GlassSlider}" Minimum="0" Maximum="100" ValueChanged="SliderBrightness_ValueChanged" />
+                                </DockPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- ROW 4: Live CPU/RAM + Quick Footer Actions -->
+                    <Border x:Name="CardSystem" CornerRadius="16" BorderThickness="1" Padding="12,9">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <Grid x:Name="SystemMetricsRow" Grid.Row="0" Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="12" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <!-- CPU -->
+                                <StackPanel Grid.Column="0">
+                                    <DockPanel Margin="0,0,0,3">
+                                        <TextBlock x:Name="LblCpu" Text="CPU" FontSize="11" FontWeight="SemiBold" />
+                                        <TextBlock x:Name="TxtCpuVal" DockPanel.Dock="Right" HorizontalAlignment="Right" Text="0%" FontSize="11" />
+                                    </DockPanel>
+                                    <Border Height="6" CornerRadius="3" Background="#20FFFFFF">
+                                        <Border x:Name="BarCpuFill" HorizontalAlignment="Left" Width="10" CornerRadius="3" />
+                                    </Border>
+                                </StackPanel>
+
+                                <!-- RAM -->
+                                <StackPanel Grid.Column="2">
+                                    <DockPanel Margin="0,0,0,3">
+                                        <TextBlock x:Name="LblRam" Text="RAM" FontSize="11" FontWeight="SemiBold" />
+                                        <TextBlock x:Name="TxtRamVal" DockPanel.Dock="Right" HorizontalAlignment="Right" Text="0%" FontSize="11" />
+                                    </DockPanel>
+                                    <Border Height="6" CornerRadius="3" Background="#20FFFFFF">
+                                        <Border x:Name="BarRamFill" HorizontalAlignment="Left" Width="10" CornerRadius="3" />
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- Footer Quick Shortcuts -->
+                            <UniformGrid x:Name="FooterShortcutsRow" Grid.Row="1" Columns="4">
+                                <Border x:Name="BtnFootBt" CornerRadius="9" Padding="6,5" Margin="0,0,4,0" Cursor="Hand" MouseLeftButtonUp="FootBtSettings_Click" ToolTip="Bluetooth Cihazları">
+                                    <TextBlock x:Name="GlyphFootBt" FontFamily="Segoe MDL2 Assets" Text="&#xE702;" FontSize="13" HorizontalAlignment="Center" />
+                                </Border>
+                                <Border x:Name="BtnFootSound" CornerRadius="9" Padding="6,5" Margin="2,0,2,0" Cursor="Hand" MouseLeftButtonUp="FootSoundSettings_Click" ToolTip="Ses Çıkış Aygıtları">
+                                    <TextBlock x:Name="GlyphFootSound" FontFamily="Segoe MDL2 Assets" Text="&#xE7F6;" FontSize="13" HorizontalAlignment="Center" />
+                                </Border>
+                                <Border x:Name="BtnFootLock" CornerRadius="9" Padding="6,5" Margin="2,0,2,0" Cursor="Hand" MouseLeftButtonUp="FootLock_Click" ToolTip="Bilgisayarı Kilitle">
+                                    <TextBlock x:Name="GlyphFootLock" FontFamily="Segoe MDL2 Assets" Text="&#xE72E;" FontSize="13" HorizontalAlignment="Center" />
+                                </Border>
+                                <Border x:Name="BtnFootSettings" CornerRadius="9" Padding="6,5" Margin="4,0,0,0" Cursor="Hand" MouseLeftButtonUp="FootSettings_Click" ToolTip="NovaBar Ayarları">
+                                    <TextBlock x:Name="GlyphFootSettings" FontFamily="Segoe MDL2 Assets" Text="&#xE713;" FontSize="13" HorizontalAlignment="Center" />
+                                </Border>
+                            </UniformGrid>
+                        </Grid>
+                    </Border>
+
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,938 @@
+<Window x:Class="NovaBar.Views.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NovaBar — Ayarlar"
+        Width="940"
+        Height="680"
+        MinWidth="780"
+        MinHeight="540"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        WindowStartupLocation="CenterScreen"
+        Foreground="#F2F4F8"
+        FontFamily="Segoe UI Variable"
+        FontSize="13">
+
+    <Window.Resources>
+        <!-- Soft Black & Dark Gray Matte Gradient Palette -->
+        <LinearGradientBrush x:Key="WindowMatteBg" StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#0D0E12" Offset="0.0" />
+            <GradientStop Color="#14161B" Offset="0.52" />
+            <GradientStop Color="#1A1D24" Offset="1.0" />
+        </LinearGradientBrush>
+
+        <LinearGradientBrush x:Key="SidebarBg" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#0A0B0E" Offset="0.0" />
+            <GradientStop Color="#111318" Offset="1.0" />
+        </LinearGradientBrush>
+
+        <LinearGradientBrush x:Key="CardBg" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#1C1F27" Offset="0.0" />
+            <GradientStop Color="#161920" Offset="1.0" />
+        </LinearGradientBrush>
+
+        <SolidColorBrush x:Key="CardBorder" Color="#20FFFFFF" />
+        <SolidColorBrush x:Key="AccentBrush" Color="#58A6FF" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#939CAE" />
+        <SolidColorBrush x:Key="InputBg" Color="#101217" />
+
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#F2F4F8" />
+        </Style>
+
+        <Style x:Key="PageTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="20" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+            <Setter Property="Margin" Value="0,0,0,14" />
+        </Style>
+
+        <Style x:Key="SectionTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="#F5F7FA" />
+            <Setter Property="Margin" Value="0,0,0,10" />
+        </Style>
+
+        <Style x:Key="CardStyle" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource CardBg}" />
+            <Setter Property="BorderBrush" Value="{StaticResource CardBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="13" />
+            <Setter Property="Padding" Value="16,14" />
+            <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+
+        <!-- Modern iOS/macOS Row Pill ToggleSwitch (replaces legacy square checkboxes everywhere) -->
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#E6EAF2" />
+            <Setter Property="Margin" Value="0,3" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Border x:Name="RowBd" Background="Transparent" CornerRadius="8" Padding="6,6">
+                            <DockPanel LastChildFill="True">
+                                <Border x:Name="Track"
+                                        DockPanel.Dock="Right"
+                                        Width="38" Height="21"
+                                        CornerRadius="10.5"
+                                        Background="#2A2F3D"
+                                        BorderBrush="#22FFFFFF"
+                                        BorderThickness="1"
+                                        VerticalAlignment="Center"
+                                        Margin="12,0,0,0">
+                                    <Border x:Name="Knob"
+                                            Width="15" Height="15"
+                                            CornerRadius="7.5"
+                                            Background="#D5DCE8"
+                                            HorizontalAlignment="Left"
+                                            Margin="2,0">
+                                        <Border.RenderTransform>
+                                            <TranslateTransform x:Name="KnobShift" X="0" />
+                                        </Border.RenderTransform>
+                                    </Border>
+                                </Border>
+                                <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True" />
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="RowBd" Property="Background" Value="#0EFFFFFF" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Track" Property="Background" Value="#3B82F6" />
+                                <Setter TargetName="Track" Property="BorderBrush" Value="#5595FF" />
+                                <Setter TargetName="Knob" Property="Background" Value="#FFFFFF" />
+                                <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Modern Rounded Dark TextBox -->
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="{StaticResource InputBg}" />
+            <Setter Property="Foreground" Value="#F2F4F8" />
+            <Setter Property="BorderBrush" Value="#26FFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="CaretBrush" Value="#58A6FF" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="8">
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#58A6FF" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Modern Custom Dark Matte ComboBox (zero legacy white Windows chrome!) -->
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="#E6EAF2" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="ItemBd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}" Margin="2,1">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemBd" Property="Background" Value="#2A3244" />
+                                <Setter Property="Foreground" Value="#FFFFFF" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemBd" Property="Background" Value="#3358A6FF" />
+                                <Setter Property="Foreground" Value="#FFFFFF" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="#12141A" />
+            <Setter Property="Foreground" Value="#F2F4F8" />
+            <Setter Property="BorderBrush" Value="#28FFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="ToggleButton"
+                                          Focusable="False"
+                                          IsChecked="{Binding Path=IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="CbBd"
+                                                Background="#12141A"
+                                                BorderBrush="#28FFFFFF"
+                                                BorderThickness="1"
+                                                CornerRadius="8"
+                                                Padding="10,6">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="1"
+                                                           FontFamily="Segoe MDL2 Assets"
+                                                           Text="&#xE70D;"
+                                                           FontSize="10"
+                                                           Foreground="#939CAE"
+                                                           VerticalAlignment="Center"
+                                                           Margin="8,0,0,0" />
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="CbBd" Property="Background" Value="#191D26" />
+                                                <Setter TargetName="CbBd" Property="BorderBrush" Value="#42FFFFFF" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+
+                            <ContentPresenter x:Name="ContentSite"
+                                              IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="11,6,28,6"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Left" />
+
+                            <Popup x:Name="Popup"
+                                   Placement="Bottom"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   PopupAnimation="Fade"
+                                   VerticalOffset="4">
+                                <Border Background="#161922"
+                                        BorderBrush="#32FFFFFF"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="3"
+                                        MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="240">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained" />
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Modern Sleek Accent Slider -->
+        <Style TargetType="Slider">
+            <Setter Property="Height" Value="22" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center">
+                            <Border Height="5" CornerRadius="2.5" Background="#262B38" />
+                            <Track x:Name="PART_Track">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" IsTabStop="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5" CornerRadius="2.5,0,0,2.5" Background="#4B92FF" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" IsTabStop="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5" Background="Transparent" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Width="14" Height="14">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="ThumbDot" Background="#F5F8FF" CornerRadius="7" BorderBrush="#44000000" BorderThickness="1" />
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="ThumbDot" Property="Background" Value="#FFFFFF" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#232732" />
+            <Setter Property="Foreground" Value="#EEF1F6" />
+            <Setter Property="BorderBrush" Value="#26FFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="12,6.5" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2E3342" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#373D4F" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="AccentButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#2F74E0" />
+            <Setter Property="BorderBrush" Value="#5595FF" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+
+        <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#471F26" />
+            <Setter Property="BorderBrush" Value="#7A313E" />
+            <Setter Property="Foreground" Value="#FFDCE2" />
+        </Style>
+
+        <!-- Left Sidebar Radio Navigation Style -->
+        <Style x:Key="NavItemStyle" TargetType="RadioButton">
+            <Setter Property="GroupName" Value="SettingsNav" />
+            <Setter Property="Foreground" Value="#9CA5B8" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Margin" Value="0,0,0,4" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="NavBd" Background="Transparent" CornerRadius="9" Padding="11,9">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="NavIcon"
+                                           FontFamily="Segoe MDL2 Assets"
+                                           Text="{TemplateBinding Tag}"
+                                           FontSize="14"
+                                           Width="22"
+                                           VerticalAlignment="Center"
+                                           Foreground="{TemplateBinding Foreground}" />
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="NavBd" Property="Background" Value="#16FFFFFF" />
+                                <Setter Property="Foreground" Value="#E6EAF2" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="NavBd" Property="Background" Value="#262C3B" />
+                                <Setter Property="Foreground" Value="#FFFFFF" />
+                                <Setter TargetName="NavIcon" Property="Foreground" Value="#58A6FF" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="12">
+        <Border x:Name="WindowRootBorder"
+                Background="{StaticResource WindowMatteBg}"
+                BorderBrush="#2CFFFFFF"
+                BorderThickness="1"
+                CornerRadius="18"
+                ClipToBounds="True"
+                RenderTransformOrigin="0.5,0.5">
+            <Border.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="SettingsScale" ScaleX="1" ScaleY="1" />
+                    <TranslateTransform x:Name="SettingsTranslate" Y="0" />
+                </TransformGroup>
+            </Border.RenderTransform>
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="28" ShadowDepth="6" Opacity="0.48" Color="#000000" />
+            </Border.Effect>
+
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="222" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <!-- LEFT SIDEBAR -->
+                <Border Grid.Column="0" Background="{StaticResource SidebarBg}" BorderBrush="#1AFFFFFF" BorderThickness="0,0,1,0" Padding="14,16">
+                    <DockPanel>
+                        <!-- Brand Header (Draggable) -->
+                        <StackPanel DockPanel.Dock="Top" Margin="4,0,4,18" Background="Transparent" MouseLeftButtonDown="Header_DragMove">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Width="26" Height="26" CornerRadius="7" Background="#2458A6FF" BorderBrush="#4458A6FF" BorderThickness="1" Margin="0,0,9,0">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE9E9;" FontSize="13" Foreground="#58A6FF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <StackPanel>
+                                    <TextBlock Text="NovaBar" FontSize="16" FontWeight="Bold" Foreground="#FFFFFF" />
+                                    <TextBlock Text="Görev Çubuğu &amp; Kontrol" FontSize="10.5" Foreground="{StaticResource MutedBrush}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Bottom Safety Area -->
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                            <Button Content="Windows Çubuğunu Geri Getir"
+                                    Style="{StaticResource DangerButton}"
+                                    Click="RestoreWindowsTaskbar_Click"
+                                    FontSize="11.5"
+                                    Padding="10,7"
+                                    Margin="0,0,0,8"
+                                    ToolTip="Acil kurtarma kısayolu: Ctrl+Alt+Shift+T" />
+                            <TextBlock x:Name="TxtFooterStatus"
+                                       Text="Hazır • Ctrl+Alt+Shift+T"
+                                       Foreground="{StaticResource MutedBrush}"
+                                       FontSize="11"
+                                       TextTrimming="CharacterEllipsis"
+                                       HorizontalAlignment="Center" />
+                        </StackPanel>
+
+                        <!-- Navigation Items -->
+                        <StackPanel>
+                            <RadioButton x:Name="NavGeneral" Content="Genel &amp; Konum" Tag="&#xE713;" Style="{StaticResource NavItemStyle}" IsChecked="True" Checked="NavItem_Checked" />
+                            <RadioButton x:Name="NavAppearance" Content="Görünüm &amp; Tema" Tag="&#xE790;" Style="{StaticResource NavItemStyle}" Checked="NavItem_Checked" />
+                            <RadioButton x:Name="NavControlCenter" Content="Kontrol Merkezi" Tag="&#xE9E9;" Style="{StaticResource NavItemStyle}" Checked="NavItem_Checked" />
+                            <RadioButton x:Name="NavItems" Content="Öğeler &amp; Sabitler" Tag="&#xE71D;" Style="{StaticResource NavItemStyle}" Checked="NavItem_Checked" />
+                            <RadioButton x:Name="NavWidgets" Content="Modül Düzeni" Tag="&#xE8A9;" Style="{StaticResource NavItemStyle}" Checked="NavItem_Checked" />
+                            <RadioButton x:Name="NavRules" Content="Kısayollar &amp; Kurallar" Tag="&#xE765;" Style="{StaticResource NavItemStyle}" Checked="NavItem_Checked" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <!-- RIGHT CONTENT AREA -->
+                <Grid Grid.Column="1">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="46" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Draggable Top Bar -->
+                    <DockPanel Grid.Row="0" Background="Transparent" MouseLeftButtonDown="Header_DragMove" Margin="20,0,14,0">
+                        <TextBlock Text="Değişiklikler anında canlı olarak uygulanır"
+                                   Foreground="{StaticResource MutedBrush}"
+                                   FontSize="11.5"
+                                   VerticalAlignment="Center" />
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button Width="30" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Click="Minimize_Click" ToolTip="Küçült" Margin="0,0,4,0">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE921;" FontSize="10" Foreground="#A7B4CC" />
+                            </Button>
+                            <Button Width="30" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Click="Close_Click" ToolTip="Kapat">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8BB;" FontSize="10" Foreground="#E6EAF2" />
+                            </Button>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <!-- Pages Host -->
+                    <Grid x:Name="PagesHost" Grid.Row="1" Margin="22,2,18,16">
+
+                        <!-- PAGE 1: GENEL & KONUM -->
+                        <ScrollViewer x:Name="PageGeneral" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="Genel &amp; Konum" Style="{StaticResource PageTitle}" />
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Windows Görev Çubuğu Entegrasyonu" Style="{StaticResource SectionTitle}" />
+                                        <CheckBox x:Name="ChkHideNative" Content="Yerel Windows görev çubuğunu gizle (çıkışta otomatik geri yüklenir)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkReserveSpace" Content="Ekran çalışma alanı ayır (pencereler dock'un altına girmez)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkStartup" Content="Windows açılışında NovaBar'ı otomatik başlat" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkAllMonitors" Content="Tüm monitörlerde göster" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <DockPanel Margin="0,8,0,0">
+                                            <TextBlock Text="Hedef Monitör:" Width="175" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <ComboBox x:Name="CmbMonitor" SelectionChanged="AnySettingChanged" />
+                                        </DockPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Yüzen Sağ Medya Paneli (Dock Yanı)" Style="{StaticResource SectionTitle}" />
+                                        <CheckBox x:Name="ChkFloatingMedia" Content="Dock'un sağ tarafında ayrı yüzen Çalınan Medya panelini göster" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkMediaOnlyPlaying" Content="Sadece aktif medya oynatılırken göster (duraklatınca gizle)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <Grid Margin="0,6,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="62" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="Medya Paneli Genişliği:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldMediaPanelW" Grid.Column="1" Minimum="190" Maximum="330" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValMediaPanelW" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Konum, Boyut ve Yüzen Mod" Style="{StaticResource SectionTitle}" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="62" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" /><RowDefinition Height="34" />
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" /><RowDefinition Height="34" />
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" /><RowDefinition Height="34" />
+                                            </Grid.RowDefinitions>
+
+                                            <TextBlock Grid.Row="0" Text="Çubuk Konumu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <ComboBox x:Name="CmbPosition" Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" SelectionChanged="AnySettingChanged" />
+
+                                            <TextBlock Grid.Row="1" Text="Genişlik Modu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <ComboBox x:Name="CmbWidthMode" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" SelectionChanged="AnySettingChanged" />
+
+                                            <TextBlock Grid.Row="2" Text="Özel Genişlik (%):" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldWidthPct" Grid.Row="2" Grid.Column="1" Minimum="35" Maximum="100" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValWidthPct" Grid.Row="2" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="3" Text="Çubuk Yüksekliği:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldBarHeight" Grid.Row="3" Grid.Column="1" Minimum="34" Maximum="84" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValBarHeight" Grid.Row="3" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="4" Text="Köşe Yarıçapı:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldCornerRadius" Grid.Row="4" Grid.Column="1" Minimum="0" Maximum="30" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValCornerRadius" Grid.Row="4" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="5" Text="Dikey Kenar Boşluğu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldVMargin" Grid.Row="5" Grid.Column="1" Minimum="0" Maximum="28" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValVMargin" Grid.Row="5" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="6" Text="Yatay Kenar Boşluğu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldHMargin" Grid.Row="6" Grid.Column="1" Minimum="0" Maximum="80" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValHMargin" Grid.Row="6" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="7" Text="İç Yatay Dolgu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldInnerPad" Grid.Row="7" Grid.Column="1" Minimum="4" Maximum="32" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValInnerPad" Grid.Row="7" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="8" Text="Modüller Arası Boşluk:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldModuleSpacing" Grid.Row="8" Grid.Column="1" Minimum="0" Maximum="28" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValModuleSpacing" Grid.Row="8" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Otomatik Gizleme &amp; iPhone Alt Çizgisi" Style="{StaticResource SectionTitle}" />
+                                        <CheckBox x:Name="ChkAutoHide" Content="Otomatik gizle (gizliyken ortada iPhone çizgisi görünür; sadece çizgiye gelince açılır)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <Grid Margin="0,6,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="68" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="32" /><RowDefinition Height="32" /><RowDefinition Height="32" />
+                                            </Grid.RowDefinitions>
+
+                                            <TextBlock Grid.Row="0" Text="Alt Çizgi Genişliği:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldHomePillW" Grid.Row="0" Grid.Column="1" Minimum="70" Maximum="260" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValHomePillW" Grid.Row="0" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="1" Text="Gizleme Gecikmesi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldAutoHideDelay" Grid.Row="1" Grid.Column="1" Minimum="100" Maximum="2000" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValAutoHideDelay" Grid.Row="1" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="2" Text="Animasyon Süresi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldAnimMs" Grid.Row="2" Grid.Column="1" Minimum="80" Maximum="450" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValAnimMs" Grid.Row="2" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- PAGE 2: GÖRÜNÜM & TEMA -->
+                        <ScrollViewer x:Name="PageAppearance" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="Görünüm &amp; Dock Teması" Style="{StaticResource PageTitle}" />
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Hazır Tema Paketleri (Dock &amp; Açılır Paneller)" Style="{StaticResource SectionTitle}" />
+                                        <WrapPanel Margin="0,0,0,8">
+                                            <Button Content="Liquid Glass (Koyu)" Style="{StaticResource AccentButton}" Click="Preset_Click" Tag="Liquid Glass" Margin="0,0,8,8" />
+                                            <Button Content="Liquid Glass (Açık)" Click="Preset_Click" Tag="Liquid Glass Light" Margin="0,0,8,8" />
+                                            <Button Content="Obsidian Glass" Click="Preset_Click" Tag="Obsidian Glass" Margin="0,0,8,8" />
+                                            <Button Content="Pitch Black OLED" Click="Preset_Click" Tag="Pitch Black OLED" Margin="0,0,8,8" />
+                                            <Button Content="Frost Light" Click="Preset_Click" Tag="Frost Light" Margin="0,0,8,8" />
+                                            <Button Content="Neon Cyber" Click="Preset_Click" Tag="Neon Cyber" Margin="0,0,8,8" />
+                                            <Button Content="Minimal Transparent" Click="Preset_Click" Tag="Minimal Transparent" Margin="0,0,8,8" />
+                                        </WrapPanel>
+                                        <CheckBox x:Name="ChkLiquidGlass" Content="Dock ve panellerde hafif Liquid Glass parlaklık &amp; kenar yansıması" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <Grid Margin="0,4,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="62" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="Cam Yansıma Yoğunluğu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldGlassSheen" Grid.Column="1" Minimum="0.0" Maximum="1.0" TickFrequency="0.05" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValGlassSheen" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Renkler, Opaklık ve Yazı Tipi" Style="{StaticResource SectionTitle}" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="62" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="36" /><RowDefinition Height="34" /><RowDefinition Height="34" />
+                                                <RowDefinition Height="36" /><RowDefinition Height="36" /><RowDefinition Height="36" />
+                                                <RowDefinition Height="36" /><RowDefinition Height="36" /><RowDefinition Height="36" />
+                                                <RowDefinition Height="34" />
+                                            </Grid.RowDefinitions>
+
+                                            <TextBlock Grid.Row="0" Text="Arka Plan Efekti:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <ComboBox x:Name="CmbBackdrop" Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" SelectionChanged="AnySettingChanged" />
+
+                                            <TextBlock Grid.Row="1" Text="Opaklık:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldOpacity" Grid.Row="1" Grid.Column="1" Minimum="0.15" Maximum="1.0" TickFrequency="0.05" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValOpacity" Grid.Row="1" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="2" Text="Kenarlık Kalınlığı:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldBorderThick" Grid.Row="2" Grid.Column="1" Minimum="0" Maximum="3" TickFrequency="0.5" IsSnapToTickEnabled="True" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValBorderThick" Grid.Row="2" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="3" Text="Arka Plan Rengi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtBgHex" Grid.Row="3" Grid.Column="1" VerticalAlignment="Center" TextChanged="ColorText_Changed" />
+                                            <Border x:Name="SwatchBg" Grid.Row="3" Grid.Column="2" Width="38" Height="24" CornerRadius="6" BorderBrush="#44FFFFFF" BorderThickness="1" HorizontalAlignment="Right" Cursor="Hand" MouseLeftButtonUp="PickColor_Click" Tag="Bg" />
+
+                                            <TextBlock Grid.Row="4" Text="Vurgu / Accent Rengi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtAccentHex" Grid.Row="4" Grid.Column="1" VerticalAlignment="Center" TextChanged="ColorText_Changed" />
+                                            <Border x:Name="SwatchAccent" Grid.Row="4" Grid.Column="2" Width="38" Height="24" CornerRadius="6" BorderBrush="#44FFFFFF" BorderThickness="1" HorizontalAlignment="Right" Cursor="Hand" MouseLeftButtonUp="PickColor_Click" Tag="Accent" />
+
+                                            <TextBlock Grid.Row="5" Text="Kenarlık Rengi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtBorderHex" Grid.Row="5" Grid.Column="1" VerticalAlignment="Center" TextChanged="ColorText_Changed" />
+                                            <Border x:Name="SwatchBorder" Grid.Row="5" Grid.Column="2" Width="38" Height="24" CornerRadius="6" BorderBrush="#44FFFFFF" BorderThickness="1" HorizontalAlignment="Right" Cursor="Hand" MouseLeftButtonUp="PickColor_Click" Tag="Border" />
+
+                                            <TextBlock Grid.Row="6" Text="Ana Metin Rengi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtTextHex" Grid.Row="6" Grid.Column="1" VerticalAlignment="Center" TextChanged="ColorText_Changed" />
+                                            <Border x:Name="SwatchText" Grid.Row="6" Grid.Column="2" Width="38" Height="24" CornerRadius="6" BorderBrush="#44FFFFFF" BorderThickness="1" HorizontalAlignment="Right" Cursor="Hand" MouseLeftButtonUp="PickColor_Click" Tag="Text" />
+
+                                            <TextBlock Grid.Row="7" Text="İkincil Metin Rengi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtMutedHex" Grid.Row="7" Grid.Column="1" VerticalAlignment="Center" TextChanged="ColorText_Changed" />
+                                            <Border x:Name="SwatchMuted" Grid.Row="7" Grid.Column="2" Width="38" Height="24" CornerRadius="6" BorderBrush="#44FFFFFF" BorderThickness="1" HorizontalAlignment="Right" Cursor="Hand" MouseLeftButtonUp="PickColor_Click" Tag="Muted" />
+
+                                            <TextBlock Grid.Row="8" Text="Yazı Tipi:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <ComboBox x:Name="CmbFontFamily" Grid.Row="8" Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" SelectionChanged="AnySettingChanged" />
+
+                                            <TextBlock Grid.Row="9" Text="Yazı Boyutu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldFontSize" Grid.Row="9" Grid.Column="1" Minimum="10" Maximum="18" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValFontSize" Grid.Row="9" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- PAGE 3: iOS KONTROL MERKEZİ ÖZELLEŞTİRME -->
+                        <ScrollViewer x:Name="PageControlCenter" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="Kontrol Merkezi (iOS Panel)" Style="{StaticResource PageTitle}" />
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Panel Boyutu ve Köşe Yuvarlaklığı" Style="{StaticResource SectionTitle}" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="62" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" />
+                                            </Grid.RowDefinitions>
+
+                                            <TextBlock Grid.Row="0" Text="Panel Genişliği (px):" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldCcWidth" Grid.Row="0" Grid.Column="1" Minimum="320" Maximum="450" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValCcWidth" Grid.Row="0" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="1" Text="Köşe Yarıçapı (px):" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldCcRadius" Grid.Row="1" Grid.Column="1" Minimum="10" Maximum="28" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValCcRadius" Grid.Row="1" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Görünecek iOS Panel Modülleri" Style="{StaticResource SectionTitle}" />
+                                        <TextBlock Text="İstemediğiniz bölümleri kapatarak Kontrol Merkezi'ni sadeleştirebilir veya genişletebilirsiniz."
+                                                   Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,0,0,8" TextWrapping="Wrap" />
+                                        <CheckBox x:Name="ChkCcConn" Content="Bağlantı Kartı (Bluetooth, Wi-Fi / Ağ, Windows Koyu Mod)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkCcMedia" Content="Şimdi Çalınıyor Medya Kartı (Albüm kapağı &amp; oynatma kontrolü)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkCcQuick" Content="Hızlı Aksiyon Satırı (Uyanık Tut, Oto Gizle, Ekran Al)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkCcVol" Content="Ana Ses Kaydırıcısı" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkCcBright" Content="DDC/CI Ekran Parlaklığı Kaydırıcısı" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkCcStats" Content="Canlı CPU &amp; RAM Sistem Monitörü" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkCcFooter" Content="Alt Hızlı Kısayollar (Bluetooth Cihazları, Ses Çıkışı, Kilitle, Ayarlar)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- PAGE 4: ÖĞELER & SABİTLER -->
+                        <ScrollViewer x:Name="PageItems" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="Öğeler &amp; Sabit Uygulamalar" Style="{StaticResource PageTitle}" />
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Uygulama İkonları ve Davranış" Style="{StaticResource SectionTitle}" />
+                                        <CheckBox x:Name="ChkGroupApps" Content="Aynı uygulamanın birden fazla penceresini tek ikonda grupla" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkShowTitles" Content="İkonların yanında pencere/uygulama başlıklarını göster" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkHoverScale" Content="Üzerine gelince ikon büyütme animasyonu" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkMiddleClickNew" Content="Orta tıkla uygulamanın yeni penceresini aç" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkShowDockTooltips" Content="Dock simgelerinin üzerine gelince bilgi metni (Tooltip) göster" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkWindowGenie" Content="Dock'tan pencere açıp küçültürken Süpürge (Genie) animasyonu" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+
+                                        <Grid Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="62" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" /><RowDefinition Height="34" />
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" /><RowDefinition Height="34" />
+                                                <RowDefinition Height="36" />
+                                            </Grid.RowDefinitions>
+
+                                            <TextBlock Grid.Row="0" Text="İkon Boyutu:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldIconSize" Grid.Row="0" Grid.Column="1" Minimum="16" Maximum="42" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValIconSize" Grid.Row="0" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="1" Text="Öğe Yüksekliği:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldItemHeight" Grid.Row="1" Grid.Column="1" Minimum="26" Maximum="68" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValItemHeight" Grid.Row="1" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="2" Text="Öğeler Arası Boşluk:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldItemSpacing" Grid.Row="2" Grid.Column="1" Minimum="0" Maximum="18" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValItemSpacing" Grid.Row="2" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="3" Text="Öğe Köşe Yarıçapı:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldItemRadius" Grid.Row="3" Grid.Column="1" Minimum="0" Maximum="20" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValItemRadius" Grid.Row="3" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="4" Text="Maks. Başlık Genişliği:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <Slider x:Name="SldMaxTitleW" Grid.Row="4" Grid.Column="1" Minimum="60" Maximum="240" VerticalAlignment="Center" ValueChanged="AnySliderChanged" />
+                                            <TextBlock x:Name="ValMaxTitleW" Grid.Row="4" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Row="5" Text="Aktif Gösterge Stili:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <ComboBox x:Name="CmbIndicator" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" SelectionChanged="AnySettingChanged" />
+
+                                            <TextBlock Grid.Row="6" Text="Başlat Butonu Yazısı:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtStartLabel" Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" TextChanged="AnyTextChanged" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Saat ve Tarih Biçimi" Style="{StaticResource SectionTitle}" />
+                                        <CheckBox x:Name="ChkShowSeconds" Content="Saniyeyi göster" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkShowDate" Content="Tarihi göster" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <Grid Margin="0,6,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="175" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="34" /><RowDefinition Height="34" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Text="Saat Biçimi (ör. HH:mm):" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtClockFormat" Grid.Row="0" Grid.Column="1" VerticalAlignment="Center" TextChanged="AnyTextChanged" />
+                                            <TextBlock Grid.Row="1" Text="Tarih Biçimi (ör. dd.MM.yyyy):" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                                            <TextBox x:Name="TxtDateFormat" Grid.Row="1" Grid.Column="1" VerticalAlignment="Center" TextChanged="AnyTextChanged" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Otomatik Windows Sabitleri" Style="{StaticResource SectionTitle}" />
+                                        <TextBlock Text="Windows görev çubuğuna sabitlediğiniz veya kaldırdığınız uygulamalar dock ile anlık olarak otomatik senkronize edilir. Ayrıca dock üzerindeki herhangi bir uygulamaya sağ tıklayarak da sabitleyebilir veya kaldırabilirsiniz."
+                                                   Foreground="{StaticResource MutedBrush}" FontSize="12" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- PAGE 5: MODÜL DÜZENİ -->
+                        <Grid x:Name="PageWidgets" Visibility="Collapsed">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="Modül Düzeni" Style="{StaticResource PageTitle}" />
+                            <Border Grid.Row="1" Style="{StaticResource CardStyle}" Margin="0">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="*" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Grid.Row="0"
+                                               Text="Her modülün görünürlüğünü, Sol / Orta / Sağ bölgesini ve sırasını özelleştirin."
+                                               Foreground="{StaticResource MutedBrush}" Margin="0,0,0,10" TextWrapping="Wrap" />
+
+                                    <ListBox x:Name="LstWidgets" Grid.Row="1" Background="#101217" Foreground="#F2F4F8" BorderBrush="#26FFFFFF" SelectionChanged="LstWidgets_SelectionChanged">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <DockPanel Margin="4,4">
+                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Foreground="#939CAE" VerticalAlignment="Center" Margin="12,0,0,0">
+                                                        <Run Text="[" /><Run Text="{Binding Zone}" /><Run Text="]  " /><Run Text="{Binding IsEnabled}" />
+                                                    </TextBlock>
+                                                </DockPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+
+                                    <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
+                                        <CheckBox x:Name="ChkWidgetEnabled" Content="Aktif" VerticalAlignment="Center" Margin="0,0,14,0" Click="WidgetEdit_Changed" />
+                                        <TextBlock Text="Bölge:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" Margin="0,0,6,0" />
+                                        <ComboBox x:Name="CmbWidgetZone" Width="115" Margin="0,0,12,0" SelectionChanged="WidgetZone_Changed" />
+                                        <Button Content="Yukarı Taşı" Click="WidgetUp_Click" Margin="0,0,6,0" />
+                                        <Button Content="Aşağı Taşı" Click="WidgetDown_Click" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <!-- PAGE 6: KISAYOLLAR & KURALLAR -->
+                        <ScrollViewer x:Name="PageRules" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+                            <StackPanel>
+                                <TextBlock Text="Kısayollar, Kurallar &amp; Yedekleme" Style="{StaticResource PageTitle}" />
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Tam Ekran ve Uygulama Bazlı Kurallar" Style="{StaticResource SectionTitle}" />
+                                        <CheckBox x:Name="ChkHideFullscreen" Content="Tam ekran oyun / video algılandığında dock'u otomatik gizle" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+                                        <CheckBox x:Name="ChkGameFreezeMode" Content="Otomatik Oyun Modu (Oyunlarda tüm arka plan zamanlayıcılarını dondur — %0 CPU/GPU)" Checked="AnySettingChanged" Unchecked="AnySettingChanged" />
+
+                                        <Grid Margin="0,10,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="165" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="TxtNewRuleProcess" Grid.Column="0" Margin="0,0,8,0" ToolTip="Örn: cs2, vlc, chrome" />
+                                            <ComboBox x:Name="CmbNewRuleAction" Grid.Column="1" Margin="0,0,8,0" />
+                                            <Button Content="+ Kural Ekle" Style="{StaticResource AccentButton}" Grid.Column="2" Click="AddAppRule_Click" />
+                                        </Grid>
+
+                                        <ListBox x:Name="LstAppRules" Height="130" Background="#101217" Foreground="#F2F4F8" BorderBrush="#26FFFFFF">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <DockPanel Margin="4,3">
+                                                        <TextBlock Text="{Binding ProcessName}" FontWeight="SemiBold" />
+                                                        <TextBlock DockPanel.Dock="Right" Text="{Binding Action}" Foreground="#58A6FF" HorizontalAlignment="Right" Margin="14,0,0,0" />
+                                                    </DockPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                            <Button Content="Seçili Kuralı Sil" Style="{StaticResource DangerButton}" Click="RemoveAppRule_Click" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Global Klavye Kısayolları" Style="{StaticResource SectionTitle}" />
+                                        <ListBox x:Name="LstHotkeys" Height="105" Background="#101217" Foreground="#F2F4F8" BorderBrush="#26FFFFFF" SelectionChanged="LstHotkeys_SelectionChanged" />
+                                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                            <CheckBox x:Name="ChkHkCtrl" Content="Ctrl" Margin="0,0,10,0" />
+                                            <CheckBox x:Name="ChkHkAlt" Content="Alt" Margin="0,0,10,0" />
+                                            <CheckBox x:Name="ChkHkShift" Content="Shift" Margin="0,0,10,0" />
+                                            <TextBlock Text="Tuş:" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" Margin="4,0,6,0" />
+                                            <TextBox x:Name="TxtHkKey" Width="55" Margin="0,0,10,0" />
+                                            <Button Content="Kısayolu Güncelle" Style="{StaticResource AccentButton}" Click="SaveHotkey_Click" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Profil ve Yedekleme" Style="{StaticResource SectionTitle}" />
+                                        <WrapPanel>
+                                            <Button Content="Dışa Aktar (JSON)" Click="ExportConfig_Click" Margin="0,0,8,8" />
+                                            <Button Content="İçe Aktar (JSON)" Click="ImportConfig_Click" Margin="0,0,8,8" />
+                                            <Button Content="Ayar Klasörünü Aç" Click="OpenConfigFolder_Click" Margin="0,0,8,8" />
+                                            <Button Content="Varsayılanlara Sıfırla" Style="{StaticResource DangerButton}" Click="ResetDefaults_Click" Margin="0,0,8,8" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                    </Grid>
+                </Grid>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

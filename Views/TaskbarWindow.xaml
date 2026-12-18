@@ -1,0 +1,255 @@
+<Window x:Class="NovaBar.Views.TaskbarWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NovaBar"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        RenderOptions.BitmapScalingMode="HighQuality"
+        MouseRightButtonUp="Window_MouseRightButtonUp"
+        MouseEnter="Window_MouseEnter"
+        MouseLeave="Window_MouseLeave">
+
+    <Window.Resources>
+        <!-- Liquid Glass ContextMenu -->
+        <Style TargetType="ContextMenu">
+            <Setter Property="Background" Value="#EB141822" />
+            <Setter Property="Foreground" Value="#F3F5FA" />
+            <Setter Property="BorderBrush" Value="#42FFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="5" />
+            <Setter Property="HasDropShadow" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="12"
+                                Padding="{TemplateBinding Padding}">
+                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="MenuItem">
+            <Setter Property="Foreground" Value="#F3F5FA" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Bd"
+                                Background="Transparent"
+                                CornerRadius="7"
+                                Padding="{TemplateBinding Padding}"
+                                Margin="2,1">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter Grid.Column="0" ContentSource="Icon" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center" RecognizesAccessKey="True" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2AFFFFFF" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Foreground" Value="#669AA4B8" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="Separator">
+            <Setter Property="Height" Value="1" />
+            <Setter Property="Margin" Value="8,4" />
+            <Setter Property="Background" Value="#24FFFFFF" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator">
+                        <Border Height="1" Background="{TemplateBinding Background}" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ToolTip">
+            <Setter Property="Background" Value="#F0141822" />
+            <Setter Property="Foreground" Value="#F3F5FA" />
+            <Setter Property="BorderBrush" Value="#3EFFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="9,5" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToolTip">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <!-- Transparent root so empty areas around HomeIndicator & between Dock and Media Panel are 100% click-through -->
+    <Grid x:Name="OuterGrid" Background="{x:Null}">
+
+        <!-- Main Dock + Separate Floating Right Media Panel Row -->
+        <StackPanel x:Name="DockRow"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top">
+            <StackPanel.RenderTransform>
+                <TranslateTransform x:Name="BarSlideTransform" Y="0" />
+            </StackPanel.RenderTransform>
+
+            <!-- Main Liquid Glass Dock Bar -->
+            <Border x:Name="RootBorder"
+                    CornerRadius="14"
+                    BorderThickness="1"
+                    SnapsToDevicePixels="True">
+                <Grid>
+                    <Border x:Name="GlassSheenOverlay"
+                            CornerRadius="13"
+                            IsHitTestVisible="False" />
+
+                    <Grid x:Name="ContentGrid" Margin="10,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="ColLeft" Width="*" />
+                            <ColumnDefinition x:Name="ColCenter" Width="Auto" />
+                            <ColumnDefinition x:Name="ColRight" Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel x:Name="LeftZone"
+                                    Grid.Column="0"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center" />
+
+                        <StackPanel x:Name="CenterZone"
+                                    Grid.Column="1"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+
+                        <StackPanel x:Name="RightZone"
+                                    Grid.Column="2"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center" />
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <!-- Separate Floating Liquid Glass Now-Playing Media Panel (Right Side of Dock) -->
+            <Border x:Name="MediaPanelBorder"
+                    Margin="10,0,0,0"
+                    Width="248"
+                    CornerRadius="14"
+                    BorderThickness="1"
+                    SnapsToDevicePixels="True"
+                    Visibility="Collapsed">
+                <Grid>
+                    <Border x:Name="MediaSheenOverlay"
+                            CornerRadius="13"
+                            IsHitTestVisible="False" />
+
+                    <Grid Margin="8,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Album Art -->
+                        <Border x:Name="DockArtBorder"
+                                Grid.Column="0"
+                                Width="30" Height="30"
+                                CornerRadius="7"
+                                Background="#26FFFFFF"
+                                ClipToBounds="True"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0">
+                            <Grid>
+                                <TextBlock x:Name="DockMediaFallbackGlyph"
+                                           FontFamily="Segoe MDL2 Assets"
+                                           Text="&#xE8D6;"
+                                           FontSize="13"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           Opacity="0.75" />
+                                <Image x:Name="DockMediaArt" Stretch="UniformToFill" />
+                            </Grid>
+                        </Border>
+
+                        <!-- Track Title & Artist -->
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,6,0">
+                            <TextBlock x:Name="DockMediaTitle"
+                                       Text="Medya çalmıyor"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="DockMediaArtist"
+                                       Text="Spotify / YouTube"
+                                       FontSize="10"
+                                       TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+
+                        <!-- Playback Buttons -->
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="BtnDockPrev" Width="24" Height="24" CornerRadius="7" Background="Transparent" Cursor="Hand" MouseLeftButtonUp="BtnDockMediaPrev_Click">
+                                <TextBlock x:Name="GlyphDockPrev" FontFamily="Segoe MDL2 Assets" Text="&#xE892;" FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <Border x:Name="BtnDockPlay" Width="26" Height="26" CornerRadius="8" Background="#24FFFFFF" Margin="2,0" Cursor="Hand" MouseLeftButtonUp="BtnDockMediaPlay_Click">
+                                <TextBlock x:Name="GlyphDockPlay" FontFamily="Segoe MDL2 Assets" Text="&#xE768;" FontSize="11.5" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <Border x:Name="BtnDockNext" Width="24" Height="24" CornerRadius="7" Background="Transparent" Cursor="Hand" MouseLeftButtonUp="BtnDockMediaNext_Click">
+                                <TextBlock x:Name="GlyphDockNext" FontFamily="Segoe MDL2 Assets" Text="&#xE893;" FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+            </Border>
+        </StackPanel>
+
+        <!-- iPhone-style Home Indicator Line (visible ONLY when AutoHide is active & Dock is hidden) -->
+        <Border x:Name="HomeIndicatorHitArea"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Height="14"
+                Width="160"
+                Background="#01000000"
+                Cursor="Hand"
+                Visibility="Collapsed"
+                Opacity="0"
+                MouseEnter="HomeIndicator_MouseEnter">
+            <Border x:Name="HomeIndicatorPill"
+                    Width="136"
+                    Height="4.5"
+                    CornerRadius="2.5"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,0,4"
+                    Background="#CCFFFFFF"
+                    BorderBrush="#55000000"
+                    BorderThickness="0.6" />
+        </Border>
+    </Grid>
+</Window>
