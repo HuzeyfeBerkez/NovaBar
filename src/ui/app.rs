@@ -596,7 +596,8 @@ impl AppController {
             })
             .unwrap_or((960, 1020));
 
-        for arg in std::env::args().skip(1) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        for (idx, arg) in args.iter().enumerate() {
             match arg.as_str() {
                 "--force-reveal" => {
                     self.cfg.auto_hide = false;
@@ -607,6 +608,18 @@ impl AppController {
                         d.target_revealed = true;
                     }
                     self.render_all_docks();
+                }
+                "--settings-tab" => {
+                    if let Some(t) = args.get(idx + 1) {
+                        use crate::ui::settings::SettingsTab;
+                        let tab = match t.as_str() {
+                            "1" => SettingsTab::Appearance,
+                            "2" => SettingsTab::ControlCenter,
+                            "3" => SettingsTab::System,
+                            _ => SettingsTab::General,
+                        };
+                        self.settings.set_tab(tab);
+                    }
                 }
                 "--open-settings" => self.settings.open(&self.gfx, &self.cfg),
                 "--open-control-center" => self.toggle_flyout(FlyoutKind::ControlCenter, anchor.0, anchor.1),

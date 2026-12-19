@@ -1,16 +1,14 @@
-use crate::config::{
-    BarPosition, BarWidthMode, IndicatorStyle, TaskbarConfig, TaskbarZone,
-};
+use crate::config::{widget_ids, BarPosition, BarWidthMode, IndicatorStyle, TaskbarConfig};
 use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
 use crate::gfx::surface::DCompSurface;
 use crate::gfx::theme::{
-    draw_glyph, draw_modern_slider, draw_obsidian_matte_panel, draw_pill_toggle, draw_text,
-    draw_thin_scrollbar, fill_rounded_rect, stroke_rounded_rect, RectF, Rgba, ThemePalette,
+    draw_glyph, draw_text, draw_thin_scrollbar, fill_circle, fill_linear_gradient_rounded,
+    fill_rounded_rect, stroke_rounded_rect, RectF, Rgba,
 };
 use crate::ui::{create_normal_dcomp_window, register_window_class, HitRegion};
 use crate::win32;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, PostMessageW, SetForegroundWindow, ShowWindow, HTCAPTION, SW_SHOW,
@@ -24,9 +22,7 @@ pub enum SettingsTab {
     General,
     Appearance,
     ControlCenter,
-    Items,
-    Modules,
-    HotkeysRules,
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,15 +31,60 @@ pub enum SettingsAction {
     DragHeader,
     SelectTab(SettingsTab),
     Toggle(String),
+    ToggleWidgetById(String),
     Slider { id: String, rect: RectF, min: f64, max: f64 },
     SetPosition(BarPosition),
     SetWidthMode(BarWidthMode),
     SetIndicator(IndicatorStyle),
     ApplyPreset(String),
-    ToggleWidget(usize),
-    CycleWidgetZone(usize),
-    MoveWidget(usize, i32),
     ResetDefaults,
+}
+
+/// Matte Black & Charcoal palette — 100% opaque, zero bleed-through, calm monochrome elegance.
+struct MattePalette {
+    font: String,
+    text: Rgba,
+    subtext: Rgba,
+    section_hdr: Rgba,
+    card_top: Rgba,
+    card_bot: Rgba,
+    card_border: Rgba,
+    divider: Rgba,
+    row_hover: Rgba,
+    control_bg: Rgba,
+    control_active: Rgba,
+    control_active_border: Rgba,
+    platinum: Rgba,
+    knob_dark: Rgba,
+    knob_muted: Rgba,
+    danger: Rgba,
+}
+
+impl MattePalette {
+    fn new(font: &str) -> Self {
+        Self {
+            font: if font.trim().is_empty() {
+                "Segoe UI Variable".to_string()
+            } else {
+                font.to_string()
+            },
+            text: Rgba::from_u8(242, 244, 248, 255),
+            subtext: Rgba::from_u8(136, 144, 158, 255),
+            section_hdr: Rgba::from_u8(122, 130, 145, 255),
+            card_top: Rgba::from_u8(24, 26, 31, 255),
+            card_bot: Rgba::from_u8(29, 32, 38, 255),
+            card_border: Rgba::from_u8(255, 255, 255, 22),
+            divider: Rgba::from_u8(255, 255, 255, 14),
+            row_hover: Rgba::from_u8(255, 255, 255, 10),
+            control_bg: Rgba::from_u8(15, 17, 21, 255),
+            control_active: Rgba::from_u8(44, 48, 57, 255),
+            control_active_border: Rgba::from_u8(255, 255, 255, 42),
+            platinum: Rgba::from_u8(226, 231, 239, 255),
+            knob_dark: Rgba::from_u8(14, 16, 20, 255),
+            knob_muted: Rgba::from_u8(146, 154, 168, 255),
+            danger: Rgba::from_u8(248, 113, 113, 255),
+        }
+    }
 }
 
 pub struct SettingsWindow {
@@ -78,6 +119,11 @@ impl SettingsWindow {
         !self.hwnd.is_invalid()
     }
 
+    pub fn set_tab(&mut self, tab: SettingsTab) {
+        self.active_tab = tab;
+        self.scroll_y = 0.0;
+    }
+
     pub fn open(&mut self, gfx: &GfxContext, cfg: &TaskbarConfig) {
         if !self.hwnd.is_invalid() {
             unsafe {
@@ -91,8 +137,8 @@ impl SettingsWindow {
         let mon = win32::primary_monitor();
         let dpi = mon.as_ref().map(|m| m.dpi_scale).unwrap_or(1.0);
         self.dpi_scale = dpi;
-        let w_dip = 820.0f32;
-        let h_dip = 590.0f32;
+        let w_dip = 748.0f32;
+        let h_dip = 548.0f32;
         let w_px = (w_dip * dpi).round() as i32;
         let h_px = (h_dip * dpi).round() as i32;
         let (x_px, y_px) = if let Some(m) = mon {
@@ -101,10 +147,12 @@ impl SettingsWindow {
                 m.bounds.top + ((m.bounds.bottom - m.bounds.top) - h_px) / 2,
             )
         } else {
-            (200, 120)
+            (220, 140)
         };
 
-        if let Some(hwnd) = create_normal_dcomp_window(SETTINGS_CLASS, "NovaBar Ayarları", x_px, y_px, w_px, h_px) {
+        if let Some(hwnd) =
+            create_normal_dcomp_window(SETTINGS_CLASS, "NovaBar Ayarları", x_px, y_px, w_px, h_px)
+        {
             if let Ok(surf) = DCompSurface::new(gfx, hwnd, w_px as u32, h_px as u32, dpi) {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -117,7 +165,9 @@ impl SettingsWindow {
                 self.dragging_slider = None;
                 self.render(gfx, cfg);
             } else {
-                unsafe { let _ = DestroyWindow(hwnd); }
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
         }
     }
@@ -125,7 +175,9 @@ impl SettingsWindow {
     pub fn close(&mut self) {
         self.surface = None;
         if !self.hwnd.is_invalid() {
-            unsafe { let _ = DestroyWindow(self.hwnd); }
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
             self.hwnd = HWND::default();
         }
         self.hit_regions.clear();
@@ -134,7 +186,13 @@ impl SettingsWindow {
         win32::trim_working_set();
     }
 
-    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32, gfx: &GfxContext, cfg: &mut TaskbarConfig) -> bool {
+    pub fn on_mouse_move(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        gfx: &GfxContext,
+        cfg: &mut TaskbarConfig,
+    ) -> bool {
         let dx = x_px as f32 / self.dpi_scale;
         let dy = y_px as f32 / self.dpi_scale;
 
@@ -160,8 +218,13 @@ impl SettingsWindow {
         false
     }
 
-    /// Returns `true` if config changed.
-    pub fn on_mouse_down(&mut self, x_px: i32, y_px: i32, gfx: &GfxContext, cfg: &mut TaskbarConfig) -> bool {
+    pub fn on_mouse_down(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        gfx: &GfxContext,
+        cfg: &mut TaskbarConfig,
+    ) -> bool {
         let dx = x_px as f32 / self.dpi_scale;
         let dy = y_px as f32 / self.dpi_scale;
         let Some(act) = self
@@ -175,7 +238,6 @@ impl SettingsWindow {
         };
 
         let mut changed = false;
-
         match act {
             SettingsAction::CloseWindow => {
                 self.close();
@@ -184,7 +246,12 @@ impl SettingsWindow {
             SettingsAction::DragHeader => {
                 unsafe {
                     let _ = ReleaseCapture();
-                    let _ = PostMessageW(self.hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                    let _ = PostMessageW(
+                        self.hwnd,
+                        WM_NCLBUTTONDOWN,
+                        WPARAM(HTCAPTION as usize),
+                        LPARAM(0),
+                    );
                 }
                 return false;
             }
@@ -196,6 +263,12 @@ impl SettingsWindow {
             SettingsAction::Toggle(id) => {
                 apply_toggle(cfg, &id);
                 changed = true;
+            }
+            SettingsAction::ToggleWidgetById(id) => {
+                if let Some(w) = cfg.widgets.iter_mut().find(|w| w.id == id) {
+                    w.is_enabled = !w.is_enabled;
+                    changed = true;
+                }
             }
             SettingsAction::Slider { id, rect, min, max } => {
                 let frac = ((dx - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0) as f64;
@@ -219,32 +292,6 @@ impl SettingsWindow {
             SettingsAction::ApplyPreset(name) => {
                 cfg.apply_theme_preset(&name);
                 changed = true;
-            }
-            SettingsAction::ToggleWidget(idx) => {
-                if let Some(w) = cfg.widgets.get_mut(idx) {
-                    w.is_enabled = !w.is_enabled;
-                    changed = true;
-                }
-            }
-            SettingsAction::CycleWidgetZone(idx) => {
-                if let Some(w) = cfg.widgets.get_mut(idx) {
-                    w.zone = match w.zone {
-                        TaskbarZone::Left => TaskbarZone::Center,
-                        TaskbarZone::Center => TaskbarZone::Right,
-                        TaskbarZone::Right => TaskbarZone::Left,
-                    };
-                    changed = true;
-                }
-            }
-            SettingsAction::MoveWidget(idx, delta) => {
-                let target = idx as i32 + delta;
-                if target >= 0 && (target as usize) < cfg.widgets.len() {
-                    cfg.widgets.swap(idx, target as usize);
-                    for (i, w) in cfg.widgets.iter_mut().enumerate() {
-                        w.order = i as i32;
-                    }
-                    changed = true;
-                }
             }
             SettingsAction::ResetDefaults => {
                 let pins = cfg.pinned_apps.clone();
@@ -271,7 +318,8 @@ impl SettingsWindow {
 
     pub fn on_mouse_wheel(&mut self, delta: i32, gfx: &GfxContext, cfg: &TaskbarConfig) {
         if self.max_scroll_y > 0.5 {
-            self.scroll_y = (self.scroll_y - (delta as f32 / 120.0) * 44.0).clamp(0.0, self.max_scroll_y);
+            self.scroll_y =
+                (self.scroll_y - (delta as f32 / 120.0) * 44.0).clamp(0.0, self.max_scroll_y);
             self.render(gfx, cfg);
         }
     }
@@ -283,290 +331,277 @@ impl SettingsWindow {
     }
 
     pub fn render(&mut self, gfx: &GfxContext, cfg: &TaskbarConfig) {
-        let Some(surf) = self.surface.take() else { return };
+        let Some(surf) = self.surface.take() else {
+            return;
+        };
         let dc = surf.dc.clone();
-        let pal = ThemePalette::from_config(cfg);
-        let accent = pal.accent;
-        let text_col = Rgba::from_u8(243, 245, 250, 255);
-        let muted_col = Rgba::from_u8(152, 162, 182, 255);
-        let card_bg = Rgba::from_u8(255, 255, 255, 11);
-        let card_border = Rgba::from_u8(255, 255, 255, 24);
+        let mp = MattePalette::new(&cfg.font_family_name);
         let w = surf.dip_width();
         let h = surf.dip_height();
 
         self.hit_regions.clear();
         surf.begin_draw();
 
-        // Soft Obsidian-Black to Charcoal-Gray Matte Gradient Background
-        let outer = RectF::new(2.0, 2.0, w - 4.0, h - 4.0);
-        draw_obsidian_matte_panel(&dc, outer, 16.0, 1.0);
+        // Soft outer matte elevation shadow
+        let pad = 8.0;
+        let outer = RectF::new(pad, pad, w - pad * 2.0, h - pad * 2.0);
+        for i in (1..=3).rev() {
+            let ex = i as f32 * 2.5;
+            fill_rounded_rect(
+                &dc,
+                RectF::new(outer.x - ex * 0.5, outer.y + ex * 0.4, outer.w + ex, outer.h + ex),
+                16.0 + ex * 0.4,
+                Rgba::new(0.0, 0.0, 0.0, 0.14 * (4 - i) as f32 / 3.0),
+            );
+        }
 
-        // Left Sidebar Panel
-        let side_w = 210.0;
-        let side_rect = RectF::new(outer.x + 1.0, outer.y + 1.0, side_w, outer.h - 2.0);
-        fill_rounded_rect(&dc, side_rect, 15.0, Rgba::from_u8(10, 12, 16, 175));
-        fill_rounded_rect(&dc, RectF::new(side_rect.x + side_rect.w - 1.0, side_rect.y + 12.0, 1.0, side_rect.h - 24.0), 0.5, Rgba::from_u8(255, 255, 255, 22));
+        // 100% Opaque Full-Matte Obsidian Black → Dark Charcoal Gradient
+        fill_linear_gradient_rounded(
+            &dc,
+            outer,
+            16.0,
+            (outer.x, outer.y),
+            (outer.x + outer.w * 0.65, outer.y + outer.h),
+            &[
+                (0.0, Rgba::from_u8(12, 13, 16, 255)),
+                (0.52, Rgba::from_u8(19, 21, 26, 255)),
+                (1.0, Rgba::from_u8(28, 31, 37, 255)),
+            ],
+        );
 
-        // Sidebar Brand Header + Drag area
-        let drag_hdr = RectF::new(outer.x, outer.y, outer.w - 48.0, 48.0);
-        self.push_hit(drag_hdr, SettingsAction::DragHeader);
-        draw_text(&dc, gfx, "NovaBar", RectF::new(side_rect.x + 20.0, side_rect.y + 16.0, 120.0, 24.0), text_col, &pal.font_family, 18.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
-        let badge = RectF::new(side_rect.x + 114.0, side_rect.y + 19.0, 74.0, 19.0);
-        fill_rounded_rect(&dc, badge, 9.5, accent.with_alpha(0.35));
-        draw_text(&dc, gfx, "Rust v2.1", badge, text_col, &pal.font_family, 10.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        // Left Sidebar — Deeper Matte Obsidian Gradient
+        let side_w = 192.0;
+        let side = RectF::new(outer.x, outer.y, side_w, outer.h);
+        fill_linear_gradient_rounded(
+            &dc,
+            side,
+            16.0,
+            (side.x, side.y),
+            (side.x, side.y + side.h),
+            &[
+                (0.0, Rgba::from_u8(9, 10, 13, 255)),
+                (1.0, Rgba::from_u8(15, 17, 21, 255)),
+            ],
+        );
+        // Square off sidebar's right-side corner radius cleanly
+        fill_rounded_rect(
+            &dc,
+            RectF::new(side.x + side.w - 16.0, side.y + 1.0, 16.0, side.h - 2.0),
+            0.0,
+            Rgba::from_u8(12, 13, 17, 255),
+        );
+        // Subtle vertical matte separator line
+        fill_rounded_rect(
+            &dc,
+            RectF::new(side.x + side.w - 1.0, side.y + 1.0, 1.0, side.h - 2.0),
+            0.0,
+            Rgba::from_u8(255, 255, 255, 18),
+        );
 
-        // Close Button (top-right)
-        let close_r = RectF::new(outer.x + outer.w - 42.0, outer.y + 12.0, 30.0, 28.0);
+        // Crisp outer hairline frame
+        stroke_rounded_rect(
+            &dc,
+            outer.inset(0.5),
+            15.5,
+            Rgba::from_u8(255, 255, 255, 28),
+            1.0,
+        );
+
+        // Draggable top bar across window (minus close button)
+        self.push_hit(
+            RectF::new(outer.x, outer.y, outer.w - 50.0, 52.0),
+            SettingsAction::DragHeader,
+        );
+
+        // Minimal Brand Header in Sidebar
+        draw_text(
+            &dc,
+            gfx,
+            "NovaBar",
+            RectF::new(side.x + 20.0, side.y + 18.0, 96.0, 26.0),
+            mp.text,
+            &mp.font,
+            17.5,
+            Weight::Bold,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+        );
+        let ver_r = RectF::new(side.x + 114.0, side.y + 22.0, 42.0, 18.0);
+        fill_rounded_rect(&dc, ver_r, 9.0, Rgba::from_u8(255, 255, 255, 16));
+        draw_text(
+            &dc,
+            gfx,
+            "v2.2",
+            ver_r,
+            mp.subtext,
+            &mp.font,
+            10.0,
+            Weight::SemiBold,
+            HAlign::Center,
+            VAlign::Center,
+            false,
+        );
+
+        // Minimal Close Button
+        let close_r = RectF::new(outer.x + outer.w - 42.0, outer.y + 14.0, 28.0, 28.0);
         let close_h = self.push_hit(close_r, SettingsAction::CloseWindow);
         if close_h {
-            fill_rounded_rect(&dc, close_r, 8.0, Rgba::from_u8(239, 68, 68, 180));
+            fill_rounded_rect(&dc, close_r, 8.0, Rgba::from_u8(255, 255, 255, 24));
         }
-        draw_glyph(&dc, gfx, "\u{E8BB}", close_r, text_col, 11.0);
+        draw_glyph(
+            &dc,
+            gfx,
+            "\u{E8BB}",
+            close_r,
+            if close_h { mp.text } else { mp.subtext },
+            10.5,
+        );
 
-        // Sidebar Navigation Tabs
+        // 4 Streamlined Navigation Categories
         let tabs = [
-            (SettingsTab::General, "\u{E713}", "Genel & Konum"),
-            (SettingsTab::Appearance, "\u{E790}", "Görünüm & Tema"),
+            (SettingsTab::General, "\u{E713}", "Genel"),
+            (SettingsTab::Appearance, "\u{E790}", "Görünüm"),
             (SettingsTab::ControlCenter, "\u{E9E9}", "Kontrol Merkezi"),
-            (SettingsTab::Items, "\u{E737}", "Öğeler & Sabitler"),
-            (SettingsTab::Modules, "\u{F0E2}", "Modül Düzeni"),
-            (SettingsTab::HotkeysRules, "\u{E765}", "Kısayollar & Sistem"),
+            (SettingsTab::System, "\u{E765}", "Sistem"),
         ];
         for (i, (tab, glyph, label)) in tabs.into_iter().enumerate() {
-            let tr = RectF::new(side_rect.x + 12.0, side_rect.y + 64.0 + i as f32 * 42.0, side_w - 24.0, 36.0);
+            let tr = RectF::new(side.x + 12.0, side.y + 68.0 + i as f32 * 44.0, side_w - 24.0, 38.0);
             let active = self.active_tab == tab;
             let hov = self.push_hit(tr, SettingsAction::SelectTab(tab));
+
             if active {
-                fill_rounded_rect(&dc, tr, 10.0, accent.with_alpha(0.20));
-                stroke_rounded_rect(&dc, tr.inset(0.5), 9.5, accent.with_alpha(0.50), 1.0);
+                fill_linear_gradient_rounded(
+                    &dc,
+                    tr,
+                    10.0,
+                    (tr.x, tr.y),
+                    (tr.x + tr.w, tr.y),
+                    &[
+                        (0.0, Rgba::from_u8(38, 42, 50, 255)),
+                        (1.0, Rgba::from_u8(30, 33, 40, 255)),
+                    ],
+                );
+                stroke_rounded_rect(&dc, tr.inset(0.5), 9.5, Rgba::from_u8(255, 255, 255, 28), 1.0);
+                // Crisp minimal platinum indicator bar on left edge
+                fill_rounded_rect(
+                    &dc,
+                    RectF::new(tr.x + 3.0, tr.y + 10.0, 3.0, tr.h - 20.0),
+                    1.5,
+                    mp.platinum,
+                );
             } else if hov {
-                fill_rounded_rect(&dc, tr, 10.0, Rgba::from_u8(255, 255, 255, 16));
+                fill_rounded_rect(&dc, tr, 10.0, Rgba::from_u8(255, 255, 255, 11));
             }
-            draw_glyph(&dc, gfx, glyph, RectF::new(tr.x + 8.0, tr.y, 22.0, tr.h), if active { accent } else { muted_col }, 13.5);
-            draw_text(&dc, gfx, label, RectF::new(tr.x + 36.0, tr.y, tr.w - 42.0, tr.h), if active { text_col } else { muted_col }, &pal.font_family, 12.2, if active { Weight::SemiBold } else { Weight::Normal }, HAlign::Left, VAlign::Center, false);
+
+            draw_glyph(
+                &dc,
+                gfx,
+                glyph,
+                RectF::new(tr.x + 12.0, tr.y, 20.0, tr.h),
+                if active { mp.text } else { mp.subtext },
+                13.5,
+            );
+            draw_text(
+                &dc,
+                gfx,
+                label,
+                RectF::new(tr.x + 39.0, tr.y, tr.w - 46.0, tr.h),
+                if active { mp.text } else { mp.subtext },
+                &mp.font,
+                12.8,
+                if active { Weight::SemiBold } else { Weight::Normal },
+                HAlign::Left,
+                VAlign::Center,
+                false,
+            );
         }
 
-        // Sidebar bottom info card (Rust ultra-low overhead indicator)
-        let info_r = RectF::new(side_rect.x + 12.0, side_rect.y + side_rect.h - 68.0, side_w - 24.0, 54.0);
-        fill_rounded_rect(&dc, info_r, 10.0, Rgba::from_u8(255, 255, 255, 8));
-        stroke_rounded_rect(&dc, info_r.inset(0.5), 9.5, card_border, 1.0);
-        draw_text(&dc, gfx, "Native Rust Motoru", RectF::new(info_r.x + 10.0, info_r.y + 8.0, info_r.w - 20.0, 17.0), Rgba::from_u8(52, 211, 153, 255), &pal.font_family, 11.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-        draw_text(&dc, gfx, "Direct2D • 0 GC • Düşük RAM", RectF::new(info_r.x + 10.0, info_r.y + 27.0, info_r.w - 20.0, 16.0), muted_col, &pal.font_family, 10.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
+        // Subtle Footer Badge in Sidebar
+        draw_text(
+            &dc,
+            gfx,
+            "Native Rust • Direct2D",
+            RectF::new(side.x + 20.0, side.y + side.h - 32.0, side_w - 32.0, 18.0),
+            Rgba::from_u8(94, 102, 116, 255),
+            &mp.font,
+            10.2,
+            Weight::Normal,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+        );
 
-        // Content Viewport
-        let content_x = side_rect.x + side_w + 22.0;
-        let content_w = outer.x + outer.w - content_x - 24.0;
-        let view = RectF::new(content_x, outer.y + 54.0, content_w, outer.h - 72.0);
-
-        let tab_title = match self.active_tab {
-            SettingsTab::General => "Genel & Konum",
-            SettingsTab::Appearance => "Görünüm & Liquid Glass Tema",
-            SettingsTab::ControlCenter => "iOS Kontrol Merkezi Özelleştirme",
-            SettingsTab::Items => "Uygulama Öğeleri & Saat",
-            SettingsTab::Modules => "Modül Düzeni (Sol / Orta / Sağ)",
-            SettingsTab::HotkeysRules => "Kısayollar & Sistem",
+        // Right Content Area
+        let cx = side.x + side_w + 26.0;
+        let cw_full = outer.x + outer.w - cx - 24.0;
+        let (title, subtitle) = match self.active_tab {
+            SettingsTab::General => ("Genel", "Dock konumu, otomatik gizleme ve temel davranışlar"),
+            SettingsTab::Appearance => ("Görünüm", "Dock cam teması, saydamlık ve saat biçimi"),
+            SettingsTab::ControlCenter => ("Kontrol Merkezi", "iOS panel modülleri ve dock simgeleri"),
+            SettingsTab::System => ("Sistem", "Kısayollar ve varsayılan ayarlar"),
         };
-        draw_text(&dc, gfx, tab_title, RectF::new(content_x, outer.y + 16.0, content_w - 30.0, 28.0), text_col, &pal.font_family, 17.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
+        draw_text(
+            &dc,
+            gfx,
+            title,
+            RectF::new(cx, outer.y + 18.0, cw_full - 36.0, 26.0),
+            mp.text,
+            &mp.font,
+            18.5,
+            Weight::Bold,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+        );
+        draw_text(
+            &dc,
+            gfx,
+            subtitle,
+            RectF::new(cx, outer.y + 44.0, cw_full - 24.0, 18.0),
+            mp.subtext,
+            &mp.font,
+            11.2,
+            Weight::Normal,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+        );
 
-        unsafe { dc.PushAxisAlignedClip(&view.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
+        let view = RectF::new(cx, outer.y + 74.0, cw_full, outer.h - 90.0);
+        unsafe {
+            dc.PushAxisAlignedClip(&view.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
 
-        let cw = view.w - 12.0;
-        let mut cy = view.y - self.scroll_y;
-        let start_y = cy;
+        let cw = view.w - 10.0;
+        let mut y = view.y - self.scroll_y;
+        let start_y = y;
 
         match self.active_tab {
-            SettingsTab::General => {
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ekran Çalışma Alanı Ayır", "Tam ekran olmayan pencereler dock altına taşmaz", "ReserveScreenSpace", cfg.reserve_screen_space, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Windows Başlangıcında Çalıştır", "Bilgisayar açıldığında sıfır gecikmeyle anında başlar", "RunAtStartup", cfg.run_at_startup, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Tüm Monitörlerde Göster", "Çoklu monitörde her ekranda bağımsız dock", "ShowOnAllMonitors", cfg.show_on_all_monitors, accent, card_bg, card_border, text_col, muted_col);
-
-                // Position chips
-                self.draw_chips_row(
-                    &dc, gfx, &pal, view.x, &mut cy, cw, "Konum",
-                    &[
-                        ("Alt (Bottom)", cfg.position == BarPosition::Bottom, SettingsAction::SetPosition(BarPosition::Bottom)),
-                        ("Üst (Top)", cfg.position == BarPosition::Top, SettingsAction::SetPosition(BarPosition::Top)),
-                    ],
-                    accent, card_bg, card_border, text_col,
-                );
-
-                // Width Mode chips
-                self.draw_chips_row(
-                    &dc, gfx, &pal, view.x, &mut cy, cw, "Genişlik Modu",
-                    &[
-                        ("Otomatik Sığdır", cfg.width_mode == BarWidthMode::AutoFit, SettingsAction::SetWidthMode(BarWidthMode::AutoFit)),
-                        ("Özel Yüzde", cfg.width_mode == BarWidthMode::FloatingCustom, SettingsAction::SetWidthMode(BarWidthMode::FloatingCustom)),
-                        ("Tam Genişlik", cfg.width_mode == BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::FullWidth)),
-                    ],
-                    accent, card_bg, card_border, text_col,
-                );
-
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Dock Yüksekliği", &format!("{:.0} px", cfg.bar_height), "BarHeight", cfg.bar_height, 36.0, 76.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Köşe Yuvarlaklığı", &format!("{:.0} px", cfg.corner_radius), "CornerRadius", cfg.corner_radius, 0.0, 28.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Dikey Kenar Boşluğu", &format!("{:.0} px", cfg.vertical_margin), "VerticalMargin", cfg.vertical_margin, 0.0, 24.0, accent, card_bg, card_border, text_col, muted_col);
-
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Otomatik Gizle (iPhone Çizgisi)", "Fare yalnızca ortadaki alt çizgiye gelince açılır", "AutoHide", cfg.auto_hide, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Alt Çizgi Genişliği", &format!("{:.0} px", cfg.home_indicator_width), "HomeIndicatorWidth", cfg.home_indicator_width, 72.0, 260.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Gizlenme Gecikmesi", &format!("{} ms", cfg.auto_hide_delay_ms), "AutoHideDelayMs", cfg.auto_hide_delay_ms as f64, 150.0, 1500.0, accent, card_bg, card_border, text_col, muted_col);
-
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Tam Ekranda Gizle", "Herhangi bir uygulama veya oyun tam ekrana geçince Windows gibi otomatik gizlenir", "HideOnFullscreen", cfg.hide_on_fullscreen, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Süpürge Pencere Animasyonu (Genie)", "Pencere küçültme/büyütmede yumuşak macOS süpürge efekti", "EnableWindowGenieAnimation", cfg.enable_window_genie_animation, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ayrı Sağ Medya Paneli", "Çalan müziği dock sağında ayrı Liquid Glass panelde gösterir", "ShowFloatingMediaPanel", cfg.show_floating_media_panel, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Sadece Medya Çalarken Göster", "Müzik/video yokken sağ medya panelini gizler", "MediaPanelOnlyWhenPlaying", cfg.media_panel_only_when_playing, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Medya Paneli Genişliği", &format!("{:.0} px", cfg.media_panel_width), "MediaPanelWidth", cfg.media_panel_width, 180.0, 340.0, accent, card_bg, card_border, text_col, muted_col);
-            }
-            SettingsTab::Appearance => {
-                // Theme Preset Cards Grid (2 columns)
-                draw_text(&dc, gfx, "Hazır Tema Şablonları", RectF::new(view.x, cy, cw, 22.0), text_col, &pal.font_family, 13.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                cy += 28.0;
-                let presets = TaskbarConfig::theme_presets();
-                let col_w = (cw - 10.0) * 0.5;
-                for (i, &preset) in presets.iter().enumerate() {
-                    let r = i / 2;
-                    let c = i % 2;
-                    let pr = RectF::new(view.x + c as f32 * (col_w + 10.0), cy + r as f32 * 44.0, col_w, 36.0);
-                    let active = cfg.active_theme_preset.eq_ignore_ascii_case(preset);
-                    let hov = self.push_hit(pr, SettingsAction::ApplyPreset(preset.to_string()));
-                    fill_rounded_rect(&dc, pr, 10.0, if active { accent.with_alpha(0.24) } else if hov { Rgba::from_u8(255, 255, 255, 20) } else { card_bg });
-                    stroke_rounded_rect(&dc, pr.inset(0.5), 9.5, if active { accent } else { card_border }, 1.0);
-                    draw_text(&dc, gfx, preset, RectF::new(pr.x + 12.0, pr.y, pr.w - 24.0, pr.h), text_col, &pal.font_family, 12.0, if active { Weight::SemiBold } else { Weight::Normal }, HAlign::Left, VAlign::Center, false);
-                }
-                cy += ((presets.len() + 1) / 2) as f32 * 44.0 + 10.0;
-
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Liquid Glass Cam Efekti", "Dock ve açılır panellerde yumuşak cam parlaklığı", "EnableLiquidGlass", cfg.enable_liquid_glass, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Cam Parlaklık Yoğunluğu", &format!("{:.0}%", cfg.glass_sheen_intensity * 100.0), "GlassSheenIntensity", cfg.glass_sheen_intensity, 0.0, 0.75, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Arka Plan Opaklığı", &format!("{:.0}%", cfg.background_opacity * 100.0), "BackgroundOpacity", cfg.background_opacity, 0.25, 0.98, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Çerçeve Kalınlığı", &format!("{:.1} px", cfg.border_thickness), "BorderThickness", cfg.border_thickness, 0.0, 2.5, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Animasyon Süresi", &format!("{:.0} ms", cfg.animation_duration_ms), "AnimationDurationMs", cfg.animation_duration_ms, 100.0, 420.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Simge Hover Büyüme Efekti", "İmleç simgenin üzerine gelince hafif büyütür", "HoverScaleAnimation", cfg.hover_scale_animation, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_chips_row(
-                    &dc, gfx, &pal, view.x, &mut cy, cw, "Aktif Uygulama Göstergesi",
-                    &[
-                        ("Hap (Pill)", cfg.active_indicator == IndicatorStyle::Pill, SettingsAction::SetIndicator(IndicatorStyle::Pill)),
-                        ("Alt Çizgi", cfg.active_indicator == IndicatorStyle::Underline, SettingsAction::SetIndicator(IndicatorStyle::Underline)),
-                        ("Nokta", cfg.active_indicator == IndicatorStyle::Dot, SettingsAction::SetIndicator(IndicatorStyle::Dot)),
-                        ("Parlama", cfg.active_indicator == IndicatorStyle::BackgroundGlow, SettingsAction::SetIndicator(IndicatorStyle::BackgroundGlow)),
-                    ],
-                    accent, card_bg, card_border, text_col,
-                );
-            }
+            SettingsTab::General => self.render_general(&dc, gfx, &mp, cfg, view.x, &mut y, cw),
+            SettingsTab::Appearance => self.render_appearance(&dc, gfx, &mp, cfg, view.x, &mut y, cw),
             SettingsTab::ControlCenter => {
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Kontrol Merkezi Genişliği", &format!("{:.0} px", cfg.control_center_width), "ControlCenterWidth", cfg.control_center_width, 310.0, 460.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Panel Köşe Yuvarlaklığı", &format!("{:.0} px", cfg.control_center_corner_radius), "ControlCenterCornerRadius", cfg.control_center_corner_radius, 10.0, 30.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Bağlantı Kartları (Wi-Fi & Bluetooth)", "Hızlı kablosuz radyo aç/kapat butonları", "CcShowConnectivity", cfg.cc_show_connectivity, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Hızlı Eylemler & Tema / Uyanık Tut", "Koyu Tema, Uyanık Tut, Ekran Alıntısı, Kilitle, Görev Y.", "CcShowQuickActions", cfg.cc_show_quick_actions, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ekran Parlaklık Çubuğu (DDC/CI)", "Monitör donanım parlaklık kontrolü", "CcShowBrightness", cfg.cc_show_brightness, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ses Kaydırıcısı", "Ana ses düzeyi ve sessize alma", "CcShowVolume", cfg.cc_show_volume, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Medya Kartı", "Albüm kapağı ve çalma kontrolleri", "CcShowMedia", cfg.cc_show_media, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Canlı CPU & RAM Göstergesi", "Anlık işlemci ve bellek kullanımı", "CcShowSystemStats", cfg.cc_show_system_stats, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Alt Kısayol Çubuğu", "Windows Ses ve Ağ ayarları kısayolları", "CcShowFooterShortcuts", cfg.cc_show_footer_shortcuts, accent, card_bg, card_border, text_col, muted_col);
+                self.render_control_center_tab(&dc, gfx, &mp, cfg, view.x, &mut y, cw)
             }
-            SettingsTab::Items => {
-                // Automatic Windows Pin Sync Notice
-                let note = RectF::new(view.x, cy, cw, 54.0);
-                fill_rounded_rect(&dc, note, 11.0, accent.with_alpha(0.14));
-                stroke_rounded_rect(&dc, note.inset(0.5), 10.5, accent.with_alpha(0.40), 1.0);
-                draw_text(&dc, gfx, "Otomatik Windows Sabitleme Aktif", RectF::new(note.x + 14.0, note.y + 8.0, note.w - 28.0, 18.0), accent, &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                draw_text(&dc, gfx, "Windows görev çubuğuna sabitlediğiniz uygulamalar (Dosya Gezgini dahil) otomatik eşitlenir.", RectF::new(note.x + 14.0, note.y + 27.0, note.w - 28.0, 18.0), muted_col, &pal.font_family, 10.8, Weight::Normal, HAlign::Left, VAlign::Center, false);
-                cy += 64.0;
-
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Sabit ve Açık Uygulamaları Birleştir", "Aynı uygulama tek simgede toplanır", "CombinePinnedAndRunning", cfg.combine_pinned_and_running, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Aynı Uygulama Pencerelerini Grupla", "Birden fazla pencere tek simgede birleşir", "GroupSameAppWindows", cfg.group_same_app_windows, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Pencere Başlıklarını Göster", "Simge yanında açık pencere adını yazar", "ShowWindowTitles", cfg.show_window_titles, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Orta Tık Yeni Pencere Açar", "Simgeye orta tıklayınca yeni örnek başlatır", "MiddleClickOpensNewInstance", cfg.middle_click_opens_new_instance, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Simge Boyutu", &format!("{:.0} px", cfg.icon_size), "IconSize", cfg.icon_size, 16.0, 42.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Öğe Yüksekliği", &format!("{:.0} px", cfg.item_height), "ItemHeight", cfg.item_height, 26.0, 62.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Simgeler Arası Boşluk", &format!("{:.0} px", cfg.item_spacing), "ItemSpacing", cfg.item_spacing, 1.0, 14.0, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Saatte Tarihi Göster", "Saat altında tarih satırı görünür", "ShowDate", cfg.show_date, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Saniyeyi Göster", "Saat üzerinde canlı saniye sayacı", "ShowSeconds", cfg.show_seconds, accent, card_bg, card_border, text_col, muted_col);
-            }
-            SettingsTab::Modules => {
-                for (idx, wcfg) in cfg.widgets.iter().enumerate() {
-                    let row = RectF::new(view.x, cy, cw, 46.0);
-                    fill_rounded_rect(&dc, row, 10.0, card_bg);
-                    stroke_rounded_rect(&dc, row.inset(0.5), 9.5, card_border, 1.0);
-                    draw_text(&dc, gfx, &wcfg.display_name, RectF::new(row.x + 14.0, row.y, cw - 220.0, row.h), text_col, &pal.font_family, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-
-                    // Zone cycle chip
-                    let ztxt = match wcfg.zone {
-                        TaskbarZone::Left => "Sol",
-                        TaskbarZone::Center => "Orta",
-                        TaskbarZone::Right => "Sağ",
-                    };
-                    let zbtn = RectF::new(row.x + row.w - 190.0, row.y + 9.0, 58.0, 28.0);
-                    let zh = self.push_hit(zbtn, SettingsAction::CycleWidgetZone(idx));
-                    fill_rounded_rect(&dc, zbtn, 8.0, if zh { accent.with_alpha(0.32) } else { Rgba::from_u8(255, 255, 255, 16) });
-                    draw_text(&dc, gfx, ztxt, zbtn, text_col, &pal.font_family, 11.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
-
-                    // Up / Down arrows
-                    let up = RectF::new(row.x + row.w - 124.0, row.y + 9.0, 26.0, 28.0);
-                    let dn = RectF::new(row.x + row.w - 94.0, row.y + 9.0, 26.0, 28.0);
-                    let uh = self.push_hit(up, SettingsAction::MoveWidget(idx, -1));
-                    let dh = self.push_hit(dn, SettingsAction::MoveWidget(idx, 1));
-                    if uh { fill_rounded_rect(&dc, up, 7.0, Rgba::from_u8(255, 255, 255, 24)); }
-                    if dh { fill_rounded_rect(&dc, dn, 7.0, Rgba::from_u8(255, 255, 255, 24)); }
-                    draw_glyph(&dc, gfx, "\u{E70E}", up, muted_col, 10.0);
-                    draw_glyph(&dc, gfx, "\u{E70D}", dn, muted_col, 10.0);
-
-                    // Enable toggle
-                    let t_rect = RectF::new(row.x + row.w - 56.0, row.y + 12.0, 42.0, 22.0);
-                    let th = self.push_hit(t_rect, SettingsAction::ToggleWidget(idx));
-                    draw_pill_toggle(&dc, t_rect.x, t_rect.y, wcfg.is_enabled, accent, th);
-
-                    cy += 54.0;
-                }
-            }
-            SettingsTab::HotkeysRules => {
-                draw_text(&dc, gfx, "Global Kısayollar", RectF::new(view.x, cy, cw, 22.0), text_col, &pal.font_family, 13.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                cy += 26.0;
-                for hk in &cfg.hotkeys {
-                    let row = RectF::new(view.x, cy, cw, 40.0);
-                    fill_rounded_rect(&dc, row, 10.0, card_bg);
-                    stroke_rounded_rect(&dc, row.inset(0.5), 9.5, card_border, 1.0);
-                    let label = match hk.action.as_str() {
-                        "ToggleBar" => "NovaBar Göster / Gizle",
-                        "OpenSettings" => "NovaBar Ayarlarını Aç",
-                        "RestoreWindowsTaskbar" => "NovaBar'dan Çık ve Windows Görev Çubuğuna Dön",
-                        other => other,
-                    };
-                    draw_text(&dc, gfx, label, RectF::new(row.x + 14.0, row.y, cw - 150.0, row.h), text_col, &pal.font_family, 12.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
-                    let kchip = RectF::new(row.x + row.w - 134.0, row.y + 8.0, 122.0, 24.0);
-                    fill_rounded_rect(&dc, kchip, 7.0, accent.with_alpha(0.30));
-                    draw_text(&dc, gfx, &hk.format_display(), kchip, text_col, &pal.font_family, 11.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
-                    cy += 46.0;
-                }
-
-                cy += 12.0;
-                let auto_box = RectF::new(view.x, cy, cw, 62.0);
-                fill_rounded_rect(&dc, auto_box, 11.0, Rgba::from_u8(52, 211, 153, 22));
-                stroke_rounded_rect(&dc, auto_box.inset(0.5), 10.5, Rgba::from_u8(52, 211, 153, 72), 1.0);
-                draw_text(&dc, gfx, "Otomatik Görev Çubuğu Koruması Aktif", RectF::new(auto_box.x + 14.0, auto_box.y + 9.0, auto_box.w - 28.0, 18.0), Rgba::from_u8(52, 211, 153, 255), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                draw_text(&dc, gfx, "NovaBar kapandığında veya sonlandırıldığında Windows'un kendi görev çubuğu otomatik olarak anında geri gelir.", RectF::new(auto_box.x + 14.0, auto_box.y + 30.0, auto_box.w - 28.0, 22.0), muted_col, &pal.font_family, 10.8, Weight::Normal, HAlign::Left, VAlign::Center, true);
-                cy += 76.0;
-
-                let b2 = RectF::new(view.x, cy, cw, 38.0);
-                let h2 = self.push_hit(b2, SettingsAction::ResetDefaults);
-                fill_rounded_rect(&dc, b2, 10.0, if h2 { Rgba::from_u8(239, 68, 68, 90) } else { card_bg });
-                stroke_rounded_rect(&dc, b2.inset(0.5), 9.5, Rgba::from_u8(239, 68, 68, 110), 1.0);
-                draw_text(&dc, gfx, "Varsayılan Ayarlara Sıfırla", b2, Rgba::from_u8(252, 129, 129, 255), &pal.font_family, 11.8, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
-                cy += 48.0;
-            }
+            SettingsTab::System => self.render_system(&dc, gfx, &mp, cfg, view.x, &mut y, cw),
         }
 
-        let total_content_h = cy - start_y + 12.0;
-        self.max_scroll_y = (total_content_h - view.h).max(0.0);
+        let total_h = y - start_y + 14.0;
+        self.max_scroll_y = (total_h - view.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
-        unsafe { dc.PopAxisAlignedClip(); }
+        unsafe {
+            dc.PopAxisAlignedClip();
+        }
 
         if self.max_scroll_y > 0.5 {
             draw_thin_scrollbar(
                 &dc,
-                RectF::new(view.x + view.w - 7.0, view.y + 4.0, 6.0, view.h - 8.0),
-                total_content_h,
+                RectF::new(view.x + view.w - 6.0, view.y + 2.0, 5.0, view.h - 4.0),
+                total_h,
                 view.h,
                 self.scroll_y,
-                1.0,
+                0.85,
             );
         }
 
@@ -574,43 +609,355 @@ impl SettingsWindow {
         self.surface = Some(surf);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_toggle_row(
+    // ─── TAB 1: GENEL ──────────────────────────────────────────────────────────
+    fn render_general(
         &mut self,
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        dc: &ID2D1DeviceContext,
         gfx: &GfxContext,
-        pal: &ThemePalette,
+        mp: &MattePalette,
+        cfg: &TaskbarConfig,
         x: f32,
-        cy: &mut f32,
+        y: &mut f32,
+        w: f32,
+    ) {
+        self.draw_section_label(dc, gfx, mp, x, y, w, "BAŞLANGIÇ VE EKRAN");
+        let g1 = RectF::new(x, *y, w, 50.0 * 3.0);
+        draw_matte_group_card(dc, g1, mp);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Windows Başlangıcında Çalıştır", "Oturum açıldığında gecikmesiz başlar", "RunAtStartup", cfg.run_at_startup, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Tüm Monitörlerde Göster", "Çoklu monitörde her ekranda bağımsız dock", "ShowOnAllMonitors", cfg.show_on_all_monitors, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Tam Ekranda Gizle", "Tam ekran oyun ve videolarda otomatik gizlenir", "HideOnFullscreen", cfg.hide_on_fullscreen, false);
+        *y += 18.0;
+
+        self.draw_section_label(dc, gfx, mp, x, y, w, "KONUM VE BOYUT");
+        let g2 = RectF::new(x, *y, w, 52.0 + 52.0 + 62.0);
+        draw_matte_group_card(dc, g2, mp);
+        self.draw_group_segmented(
+            dc, gfx, mp, x, y, w, "Dock Konumu",
+            &[
+                ("Alt", cfg.position == BarPosition::Bottom, SettingsAction::SetPosition(BarPosition::Bottom)),
+                ("Üst", cfg.position == BarPosition::Top, SettingsAction::SetPosition(BarPosition::Top)),
+            ],
+            true,
+        );
+        self.draw_group_segmented(
+            dc, gfx, mp, x, y, w, "Genişlik Modu",
+            &[
+                ("Otomatik", cfg.width_mode != BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::AutoFit)),
+                ("Tam Genişlik", cfg.width_mode == BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::FullWidth)),
+            ],
+            true,
+        );
+        self.draw_group_slider(dc, gfx, mp, x, y, w, "Dock Boyutu", &format!("{:.0} px", cfg.bar_height), "BarHeight", cfg.bar_height, 38.0, 64.0, false);
+        *y += 18.0;
+
+        self.draw_section_label(dc, gfx, mp, x, y, w, "OTOMATİK GİZLEME VE EKSTRALAR");
+        let auto_rows_h = if cfg.auto_hide { 50.0 + 62.0 + 50.0 + 50.0 } else { 50.0 + 50.0 + 50.0 };
+        let g3 = RectF::new(x, *y, w, auto_rows_h);
+        draw_matte_group_card(dc, g3, mp);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Otomatik Gizle (Alt Çizgi)", "Fare yalnızca ortadaki alt çizgiye gelince açılır", "AutoHide", cfg.auto_hide, true);
+        if cfg.auto_hide {
+            self.draw_group_slider(dc, gfx, mp, x, y, w, "Alt Çizgi Genişliği", &format!("{:.0} px", cfg.home_indicator_width), "HomeIndicatorWidth", cfg.home_indicator_width, 80.0, 240.0, true);
+        }
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Süpürge Pencere Animasyonu", "Küçültme ve büyütmede yumuşak süpürge efekti", "EnableWindowGenieAnimation", cfg.enable_window_genie_animation, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Sağ Medya Paneli", "Çalan müziği dock sağında ayrı cam panelde gösterir", "ShowFloatingMediaPanel", cfg.show_floating_media_panel, false);
+    }
+
+    // ─── TAB 2: GÖRÜNÜM ────────────────────────────────────────────────────────
+    fn render_appearance(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        gfx: &GfxContext,
+        mp: &MattePalette,
+        cfg: &TaskbarConfig,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+    ) {
+        self.draw_section_label(dc, gfx, mp, x, y, w, "DOCK TEMASI");
+        let presets: [(&str, &str, Rgba, Rgba); 6] = [
+            ("Liquid Glass", "Yumuşak koyu cam", Rgba::from_u8(24, 34, 52, 255), Rgba::from_u8(88, 166, 255, 255)),
+            ("Obsidian Glass", "Koyu antrasit cam", Rgba::from_u8(22, 25, 33, 255), Rgba::from_u8(120, 160, 240, 255)),
+            ("Pitch Black OLED", "Tam siyah mat", Rgba::from_u8(8, 9, 12, 255), Rgba::from_u8(0, 229, 163, 255)),
+            ("Liquid Glass Light", "Açık buzlu cam", Rgba::from_u8(228, 236, 248, 255), Rgba::from_u8(37, 99, 235, 255)),
+            ("Neon Cyber", "Mor gece camı", Rgba::from_u8(22, 16, 44, 255), Rgba::from_u8(217, 70, 239, 255)),
+            ("Minimal Transparent", "İnce saydam cam", Rgba::from_u8(30, 34, 44, 255), Rgba::from_u8(148, 163, 184, 255)),
+        ];
+
+        let col_w = (w - 10.0) * 0.5;
+        for (i, (name, desc, c1, c2)) in presets.iter().enumerate() {
+            let r = i / 2;
+            let c = i % 2;
+            let pr = RectF::new(x + c as f32 * (col_w + 10.0), *y + r as f32 * 56.0, col_w, 48.0);
+            let active = cfg.active_theme_preset.eq_ignore_ascii_case(name);
+            let hov = self.push_hit(pr, SettingsAction::ApplyPreset((*name).to_string()));
+
+            fill_linear_gradient_rounded(
+                dc,
+                pr,
+                11.0,
+                (pr.x, pr.y),
+                (pr.x, pr.y + pr.h),
+                &[
+                    (0.0, if active { Rgba::from_u8(38, 42, 50, 255) } else if hov { Rgba::from_u8(31, 34, 41, 255) } else { mp.card_top }),
+                    (1.0, if active { Rgba::from_u8(32, 36, 44, 255) } else { mp.card_bot }),
+                ],
+            );
+            stroke_rounded_rect(
+                dc,
+                pr.inset(0.5),
+                10.5,
+                if active { mp.platinum.with_alpha(0.75) } else { mp.card_border },
+                if active { 1.25 } else { 1.0 },
+            );
+
+            // Mini swatch preview pill
+            let sw = RectF::new(pr.x + 12.0, pr.y + 12.0, 24.0, 24.0);
+            fill_rounded_rect(dc, sw, 8.0, *c1);
+            fill_circle(dc, sw.x + 17.0, sw.y + 17.0, 5.0, *c2);
+            stroke_rounded_rect(dc, sw, 8.0, Rgba::from_u8(255, 255, 255, 48), 0.9);
+
+            draw_text(dc, gfx, name, RectF::new(pr.x + 44.0, pr.y + 7.0, pr.w - 54.0, 18.0), mp.text, &mp.font, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            draw_text(dc, gfx, desc, RectF::new(pr.x + 44.0, pr.y + 25.0, pr.w - 54.0, 15.0), mp.subtext, &mp.font, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
+        }
+        *y += 3.0 * 56.0 + 12.0;
+
+        self.draw_section_label(dc, gfx, mp, x, y, w, "CAM VE ŞEFFAFLIK");
+        let g1 = RectF::new(x, *y, w, 50.0 + 62.0 + 62.0);
+        draw_matte_group_card(dc, g1, mp);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Liquid Glass Cam Parlaklığı", "Dock ve açılır panellerde yumuşak cam yansıması", "EnableLiquidGlass", cfg.enable_liquid_glass, true);
+        self.draw_group_slider(dc, gfx, mp, x, y, w, "Arka Plan Opaklığı", &format!("{:.0}%", cfg.background_opacity * 100.0), "BackgroundOpacity", cfg.background_opacity, 0.30, 0.96, true);
+        self.draw_group_slider(dc, gfx, mp, x, y, w, "Köşe Yuvarlaklığı", &format!("{:.0} px", cfg.corner_radius), "CornerRadius", cfg.corner_radius, 0.0, 24.0, false);
+        *y += 18.0;
+
+        self.draw_section_label(dc, gfx, mp, x, y, w, "SİMGE VE SAAT");
+        let g2 = RectF::new(x, *y, w, 52.0 + 50.0 + 50.0 + 50.0);
+        draw_matte_group_card(dc, g2, mp);
+        self.draw_group_segmented(
+            dc, gfx, mp, x, y, w, "Aktif Uygulama Göstergesi",
+            &[
+                ("Hap", cfg.active_indicator == IndicatorStyle::Pill, SettingsAction::SetIndicator(IndicatorStyle::Pill)),
+                ("Çizgi", cfg.active_indicator == IndicatorStyle::Underline, SettingsAction::SetIndicator(IndicatorStyle::Underline)),
+                ("Nokta", cfg.active_indicator == IndicatorStyle::Dot, SettingsAction::SetIndicator(IndicatorStyle::Dot)),
+            ],
+            true,
+        );
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Hover Büyüme Efekti", "Fare simge üzerine gelince akıcı olarak büyür", "HoverScaleAnimation", cfg.hover_scale_animation, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Saatte Tarihi Göster", "Saat altında tarih satırı görünür", "ShowDate", cfg.show_date, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Saniyeyi Göster", "Saat üzerinde canlı saniye gösterimi", "ShowSeconds", cfg.show_seconds, false);
+    }
+
+    // ─── TAB 3: KONTROL MERKEZİ ────────────────────────────────────────────────
+    fn render_control_center_tab(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        gfx: &GfxContext,
+        mp: &MattePalette,
+        cfg: &TaskbarConfig,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+    ) {
+        self.draw_section_label(dc, gfx, mp, x, y, w, "iOS KONTROL MERKEZİ MODÜLLERİ");
+        let g1 = RectF::new(x, *y, w, 50.0 * 6.0);
+        draw_matte_group_card(dc, g1, mp);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Wi-Fi ve Bluetooth Kartları", "Hızlı kablosuz bağlantı kontrolleri", "CcShowConnectivity", cfg.cc_show_connectivity, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Hızlı Eylemler", "Koyu Tema, Uyanık Tut, Ekran Al, Kilitle", "CcShowQuickActions", cfg.cc_show_quick_actions, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Monitör Parlaklığı", "Donanım DDC/CI parlaklık kaydırıcısı", "CcShowBrightness", cfg.cc_show_brightness, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Ses Düzeyi", "Ana ses çubuğu ve sessize alma", "CcShowVolume", cfg.cc_show_volume, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Çalınan Medya Kartı", "Albüm kapağı ve müzik kontrolleri", "CcShowMedia", cfg.cc_show_media, true);
+        self.draw_group_toggle(dc, gfx, mp, x, y, w, "Canlı CPU ve RAM", "Anlık sistem kaynak göstergesi", "CcShowSystemStats", cfg.cc_show_system_stats, false);
+        *y += 18.0;
+
+        self.draw_section_label(dc, gfx, mp, x, y, w, "DOCK SAĞ ARAÇ SİMGELERİ");
+        let widget_list = [
+            (widget_ids::SYSTEM_TRAY, "Arka Plan Uygulamaları (^)", "Gizli sistem tepsisi simgeleri"),
+            (widget_ids::SYSTEM_VOLUME, "Ses Simgesi", "Hızlı ses ve çıkış/giriş cihaz seçimi"),
+            (widget_ids::NETWORK_STATUS, "Ağ Simgesi", "Ethernet ve Wi-Fi durum paneli"),
+            (widget_ids::CONTROL_CENTER, "Kontrol Merkezi Simgesi", "iOS tarzı kontrol paneli"),
+            (widget_ids::CLOCK, "Saat ve Takvim", "Saat, Türkçe takvim ve Pomodoro"),
+            (widget_ids::SHOW_DESKTOP, "Masaüstünü Göster", "Sağ kenardaki ince masaüstü çubuğu"),
+        ];
+        let g2 = RectF::new(x, *y, w, 50.0 * widget_list.len() as f32);
+        draw_matte_group_card(dc, g2, mp);
+        for (i, (wid, title, sub)) in widget_list.iter().enumerate() {
+            let enabled = cfg.widgets.iter().find(|wc| wc.id == *wid).map(|wc| wc.is_enabled).unwrap_or(true);
+            let has_div = i + 1 < widget_list.len();
+            self.draw_group_action_toggle(
+                dc, gfx, mp, x, y, w, title, sub,
+                SettingsAction::ToggleWidgetById((*wid).to_string()),
+                enabled,
+                has_div,
+            );
+        }
+    }
+
+    // ─── TAB 4: SİSTEM ─────────────────────────────────────────────────────────
+    fn render_system(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        gfx: &GfxContext,
+        mp: &MattePalette,
+        cfg: &TaskbarConfig,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+    ) {
+        self.draw_section_label(dc, gfx, mp, x, y, w, "KISAYOLLAR");
+        let g1 = RectF::new(x, *y, w, 46.0 * cfg.hotkeys.len().max(1) as f32);
+        draw_matte_group_card(dc, g1, mp);
+        for (i, hk) in cfg.hotkeys.iter().enumerate() {
+            let row = RectF::new(x, *y, w, 46.0);
+            let label = match hk.action.as_str() {
+                "ToggleBar" => "NovaBar Göster / Gizle",
+                "OpenSettings" => "NovaBar Ayarlarını Aç",
+                "RestoreWindowsTaskbar" => "NovaBar'dan Çık (Windows Çubuğuna Dön)",
+                other => other,
+            };
+            draw_text(dc, gfx, label, RectF::new(row.x + 16.0, row.y, row.w - 154.0, row.h), mp.text, &mp.font, 12.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            let kchip = RectF::new(row.x + row.w - 134.0, row.y + 11.0, 118.0, 24.0);
+            fill_rounded_rect(dc, kchip, 7.0, mp.control_bg);
+            stroke_rounded_rect(dc, kchip.inset(0.5), 6.5, mp.card_border, 1.0);
+            draw_text(dc, gfx, &hk.format_display(), kchip, mp.platinum, &mp.font, 10.8, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+            if i + 1 < cfg.hotkeys.len() {
+                fill_rounded_rect(dc, RectF::new(row.x + 16.0, row.y + row.h - 1.0, row.w - 32.0, 1.0), 0.0, mp.divider);
+            }
+            *y += 46.0;
+        }
+        *y += 18.0;
+
+        self.draw_section_label(dc, gfx, mp, x, y, w, "OTOMATİK KORUMA VE SENKRONİZASYON");
+        let info = RectF::new(x, *y, w, 92.0);
+        draw_matte_group_card(dc, info, mp);
+        draw_text(dc, gfx, "Otomatik Sabitleme & Görev Çubuğu Koruması", RectF::new(info.x + 16.0, info.y + 12.0, info.w - 32.0, 19.0), mp.text, &mp.font, 12.4, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(
+            dc,
+            gfx,
+            "• Windows'a sabitlenen uygulamalar otomatik olarak dock'a eklenir.\n• Dock simgelerini sürükleyip bırakarak serbestçe sıralayabilirsin.\n• NovaBar kapandığında Windows görev çubuğu otomatik geri gelir.",
+            RectF::new(info.x + 16.0, info.y + 34.0, info.w - 32.0, 50.0),
+            mp.subtext,
+            &mp.font,
+            10.8,
+            Weight::Normal,
+            HAlign::Left,
+            VAlign::Top,
+            true,
+        );
+        *y += 110.0;
+
+        // Clean Matte Reset Button
+        let reset_r = RectF::new(x, *y, w, 40.0);
+        let rh = self.push_hit(reset_r, SettingsAction::ResetDefaults);
+        fill_rounded_rect(
+            dc,
+            reset_r,
+            11.0,
+            if rh { Rgba::from_u8(239, 68, 68, 42) } else { mp.card_top },
+        );
+        stroke_rounded_rect(
+            dc,
+            reset_r.inset(0.5),
+            10.5,
+            if rh { mp.danger.with_alpha(0.65) } else { mp.card_border },
+            1.0,
+        );
+        draw_text(dc, gfx, "Varsayılan Ayarlara Sıfırla", reset_r, mp.danger, &mp.font, 12.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        *y += 48.0;
+    }
+
+    // ─── REUSABLE MATTE UI PRIMITIVES ──────────────────────────────────────────
+    fn draw_section_label(
+        &self,
+        dc: &ID2D1DeviceContext,
+        gfx: &GfxContext,
+        mp: &MattePalette,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+        label: &str,
+    ) {
+        draw_text(
+            dc,
+            gfx,
+            label,
+            RectF::new(x + 4.0, *y, w - 8.0, 18.0),
+            mp.section_hdr,
+            &mp.font,
+            10.2,
+            Weight::SemiBold,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+        );
+        *y += 23.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_group_toggle(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        gfx: &GfxContext,
+        mp: &MattePalette,
+        x: f32,
+        y: &mut f32,
         w: f32,
         title: &str,
         sub: &str,
         id: &str,
         value: bool,
-        accent: Rgba,
-        card_bg: Rgba,
-        card_border: Rgba,
-        text_col: Rgba,
-        muted_col: Rgba,
+        divider: bool,
     ) {
-        let r = RectF::new(x, *cy, w, 54.0);
-        let hov = self.push_hit(r, SettingsAction::Toggle(id.to_string()));
-        fill_rounded_rect(dc, r, 11.0, if hov { Rgba::from_u8(255, 255, 255, 18) } else { card_bg });
-        stroke_rounded_rect(dc, r.inset(0.5), 10.5, card_border, 1.0);
-        draw_text(dc, gfx, title, RectF::new(r.x + 14.0, r.y + 8.0, r.w - 80.0, 19.0), text_col, &pal.font_family, 12.4, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-        draw_text(dc, gfx, sub, RectF::new(r.x + 14.0, r.y + 28.0, r.w - 80.0, 17.0), muted_col, &pal.font_family, 10.6, Weight::Normal, HAlign::Left, VAlign::Center, false);
-        draw_pill_toggle(dc, r.x + r.w - 56.0, r.y + 16.0, value, accent, hov);
-        *cy += 62.0;
+        self.draw_group_action_toggle(
+            dc,
+            gfx,
+            mp,
+            x,
+            y,
+            w,
+            title,
+            sub,
+            SettingsAction::Toggle(id.to_string()),
+            value,
+            divider,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_slider_row(
+    fn draw_group_action_toggle(
         &mut self,
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        dc: &ID2D1DeviceContext,
         gfx: &GfxContext,
-        pal: &ThemePalette,
+        mp: &MattePalette,
         x: f32,
-        cy: &mut f32,
+        y: &mut f32,
+        w: f32,
+        title: &str,
+        sub: &str,
+        action: SettingsAction,
+        value: bool,
+        divider: bool,
+    ) {
+        let row = RectF::new(x, *y, w, 50.0);
+        let hov = self.push_hit(row, action);
+        if hov {
+            fill_rounded_rect(dc, row.inset(2.0), 9.0, mp.row_hover);
+        }
+        draw_text(dc, gfx, title, RectF::new(row.x + 16.0, row.y + 7.0, row.w - 82.0, 18.0), mp.text, &mp.font, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(dc, gfx, sub, RectF::new(row.x + 16.0, row.y + 26.0, row.w - 82.0, 16.0), mp.subtext, &mp.font, 10.4, Weight::Normal, HAlign::Left, VAlign::Center, false);
+        draw_matte_pill_toggle(dc, row.x + row.w - 56.0, row.y + 14.0, value, mp, hov);
+        if divider {
+            fill_rounded_rect(dc, RectF::new(row.x + 16.0, row.y + row.h - 1.0, row.w - 32.0, 1.0), 0.0, mp.divider);
+        }
+        *y += 50.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_group_slider(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        gfx: &GfxContext,
+        mp: &MattePalette,
+        x: f32,
+        y: &mut f32,
         w: f32,
         title: &str,
         val_txt: &str,
@@ -618,114 +965,167 @@ impl SettingsWindow {
         val: f64,
         min: f64,
         max: f64,
-        accent: Rgba,
-        card_bg: Rgba,
-        card_border: Rgba,
-        text_col: Rgba,
-        muted_col: Rgba,
+        divider: bool,
     ) {
-        let r = RectF::new(x, *cy, w, 62.0);
-        fill_rounded_rect(dc, r, 11.0, card_bg);
-        stroke_rounded_rect(dc, r.inset(0.5), 10.5, card_border, 1.0);
-        draw_text(dc, gfx, title, RectF::new(r.x + 14.0, r.y + 8.0, r.w - 100.0, 19.0), text_col, &pal.font_family, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-        draw_text(dc, gfx, val_txt, RectF::new(r.x + r.w - 94.0, r.y + 8.0, 80.0, 19.0), muted_col, &pal.font_family, 11.5, Weight::SemiBold, HAlign::Right, VAlign::Center, false);
+        let row = RectF::new(x, *y, w, 62.0);
+        draw_text(dc, gfx, title, RectF::new(row.x + 16.0, row.y + 8.0, row.w - 104.0, 18.0), mp.text, &mp.font, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(dc, gfx, val_txt, RectF::new(row.x + row.w - 88.0, row.y + 8.0, 72.0, 18.0), mp.subtext, &mp.font, 11.2, Weight::SemiBold, HAlign::Right, VAlign::Center, false);
 
-        let sr = RectF::new(r.x + 14.0, r.y + 32.0, r.w - 28.0, 22.0);
+        let sr = RectF::new(row.x + 16.0, row.y + 32.0, row.w - 32.0, 22.0);
         let sh = self.push_hit(sr, SettingsAction::Slider { id: id.to_string(), rect: sr, min, max });
         let frac = ((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0) as f32;
-        draw_modern_slider(dc, sr, frac, accent, sh, 1.0);
-        *cy += 70.0;
+        draw_matte_slider(dc, sr, frac, mp, sh);
+        if divider {
+            fill_rounded_rect(dc, RectF::new(row.x + 16.0, row.y + row.h - 1.0, row.w - 32.0, 1.0), 0.0, mp.divider);
+        }
+        *y += 62.0;
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_chips_row(
+    fn draw_group_segmented(
         &mut self,
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        dc: &ID2D1DeviceContext,
         gfx: &GfxContext,
-        pal: &ThemePalette,
+        mp: &MattePalette,
         x: f32,
-        cy: &mut f32,
+        y: &mut f32,
         w: f32,
         title: &str,
         options: &[(&str, bool, SettingsAction)],
-        accent: Rgba,
-        card_bg: Rgba,
-        card_border: Rgba,
-        text_col: Rgba,
+        divider: bool,
     ) {
-        let r = RectF::new(x, *cy, w, 72.0);
-        fill_rounded_rect(dc, r, 11.0, card_bg);
-        stroke_rounded_rect(dc, r.inset(0.5), 10.5, card_border, 1.0);
-        draw_text(dc, gfx, title, RectF::new(r.x + 14.0, r.y + 7.0, r.w - 28.0, 18.0), text_col, &pal.font_family, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        let row = RectF::new(x, *y, w, 52.0);
+        draw_text(dc, gfx, title, RectF::new(row.x + 16.0, row.y, row.w - 252.0, row.h), mp.text, &mp.font, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+
+        let seg_w = if options.len() >= 3 { 228.0 } else { 196.0 };
+        let track = RectF::new(row.x + row.w - seg_w - 16.0, row.y + 10.0, seg_w, 32.0);
+        fill_rounded_rect(dc, track, 9.0, mp.control_bg);
+        stroke_rounded_rect(dc, track.inset(0.5), 8.5, mp.card_border, 1.0);
+
         let n = options.len().max(1) as f32;
-        let cw = (r.w - 28.0 - (n - 1.0) * 8.0) / n;
+        let btn_w = (track.w - 6.0) / n;
         for (i, (label, active, act)) in options.iter().enumerate() {
-            let cr = RectF::new(r.x + 14.0 + i as f32 * (cw + 8.0), r.y + 32.0, cw, 30.0);
-            let ch = self.push_hit(cr, act.clone());
-            fill_rounded_rect(dc, cr, 8.0, if *active { accent.with_alpha(0.28) } else if ch { Rgba::from_u8(255, 255, 255, 20) } else { Rgba::from_u8(255, 255, 255, 9) });
-            stroke_rounded_rect(dc, cr.inset(0.5), 7.5, if *active { accent } else { card_border }, 1.0);
-            draw_text(dc, gfx, label, cr, text_col, &pal.font_family, 11.3, if *active { Weight::SemiBold } else { Weight::Normal }, HAlign::Center, VAlign::Center, false);
+            let br = RectF::new(track.x + 3.0 + i as f32 * btn_w, track.y + 3.0, btn_w, track.h - 6.0);
+            let bh = self.push_hit(br, act.clone());
+            if *active {
+                fill_rounded_rect(dc, br, 7.0, mp.control_active);
+                stroke_rounded_rect(dc, br.inset(0.5), 6.5, mp.control_active_border, 0.9);
+            } else if bh {
+                fill_rounded_rect(dc, br, 7.0, Rgba::from_u8(255, 255, 255, 10));
+            }
+            draw_text(
+                dc,
+                gfx,
+                label,
+                br,
+                if *active { mp.text } else { mp.subtext },
+                &mp.font,
+                11.2,
+                if *active { Weight::SemiBold } else { Weight::Normal },
+                HAlign::Center,
+                VAlign::Center,
+                false,
+            );
         }
-        *cy += 80.0;
+
+        if divider {
+            fill_rounded_rect(dc, RectF::new(row.x + 16.0, row.y + row.h - 1.0, row.w - 32.0, 1.0), 0.0, mp.divider);
+        }
+        *y += 52.0;
     }
+}
+
+fn draw_matte_group_card(dc: &ID2D1DeviceContext, rect: RectF, mp: &MattePalette) {
+    fill_linear_gradient_rounded(
+        dc,
+        rect,
+        12.0,
+        (rect.x, rect.y),
+        (rect.x, rect.y + rect.h),
+        &[(0.0, mp.card_top), (1.0, mp.card_bot)],
+    );
+    stroke_rounded_rect(dc, rect.inset(0.5), 11.5, mp.card_border, 1.0);
+}
+
+fn draw_matte_pill_toggle(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    on: bool,
+    mp: &MattePalette,
+    hovered: bool,
+) {
+    let r = RectF::new(x, y, 40.0, 22.0);
+    let track = if on {
+        if hovered { Rgba::from_u8(242, 245, 250, 255) } else { mp.platinum }
+    } else if hovered {
+        Rgba::from_u8(48, 53, 64, 255)
+    } else {
+        Rgba::from_u8(38, 42, 51, 255)
+    };
+    fill_rounded_rect(dc, r, 11.0, track);
+    if !on {
+        stroke_rounded_rect(dc, r.inset(0.5), 10.5, Rgba::from_u8(255, 255, 255, 24), 1.0);
+    }
+    let kx = if on { r.x + r.w - 11.0 } else { r.x + 11.0 };
+    fill_circle(dc, kx, r.y + 11.0, 7.6, if on { mp.knob_dark } else { mp.knob_muted });
+}
+
+fn draw_matte_slider(
+    dc: &ID2D1DeviceContext,
+    rect: RectF,
+    frac: f32,
+    mp: &MattePalette,
+    hovered: bool,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let ty = rect.y + (rect.h - 5.0) * 0.5;
+    fill_rounded_rect(dc, RectF::new(rect.x, ty, rect.w, 5.0), 2.5, Rgba::from_u8(42, 46, 56, 255));
+    let fw = (rect.w * frac).max(if frac > 0.01 { 5.0 } else { 0.0 });
+    if fw > 0.5 {
+        fill_rounded_rect(dc, RectF::new(rect.x, ty, fw, 5.0), 2.5, mp.platinum);
+    }
+    let tx = rect.x + rect.w * frac;
+    let cy = rect.y + rect.h * 0.5;
+    let r = if hovered { 7.6 } else { 6.6 };
+    fill_circle(dc, tx, cy, r + 1.5, Rgba::from_u8(0, 0, 0, 100));
+    fill_circle(dc, tx, cy, r, Rgba::from_u8(245, 247, 250, 255));
 }
 
 fn apply_toggle(cfg: &mut TaskbarConfig, id: &str) {
     match id {
-        "HideNativeTaskbar" => cfg.hide_native_taskbar = !cfg.hide_native_taskbar,
-        "ReserveScreenSpace" => cfg.reserve_screen_space = !cfg.reserve_screen_space,
         "RunAtStartup" => cfg.run_at_startup = !cfg.run_at_startup,
         "ShowOnAllMonitors" => cfg.show_on_all_monitors = !cfg.show_on_all_monitors,
-        "AutoHide" => cfg.auto_hide = !cfg.auto_hide,
         "HideOnFullscreen" => cfg.hide_on_fullscreen = !cfg.hide_on_fullscreen,
-        "EnableGameFreezeMode" => cfg.enable_game_freeze_mode = !cfg.enable_game_freeze_mode,
+        "AutoHide" => cfg.auto_hide = !cfg.auto_hide,
         "EnableWindowGenieAnimation" => cfg.enable_window_genie_animation = !cfg.enable_window_genie_animation,
         "ShowFloatingMediaPanel" => cfg.show_floating_media_panel = !cfg.show_floating_media_panel,
-        "MediaPanelOnlyWhenPlaying" => cfg.media_panel_only_when_playing = !cfg.media_panel_only_when_playing,
         "EnableLiquidGlass" => cfg.enable_liquid_glass = !cfg.enable_liquid_glass,
         "HoverScaleAnimation" => cfg.hover_scale_animation = !cfg.hover_scale_animation,
+        "ShowDate" => cfg.show_date = !cfg.show_date,
+        "ShowSeconds" => cfg.show_seconds = !cfg.show_seconds,
         "CcShowConnectivity" => cfg.cc_show_connectivity = !cfg.cc_show_connectivity,
         "CcShowQuickActions" => cfg.cc_show_quick_actions = !cfg.cc_show_quick_actions,
         "CcShowBrightness" => cfg.cc_show_brightness = !cfg.cc_show_brightness,
         "CcShowVolume" => cfg.cc_show_volume = !cfg.cc_show_volume,
         "CcShowMedia" => cfg.cc_show_media = !cfg.cc_show_media,
         "CcShowSystemStats" => cfg.cc_show_system_stats = !cfg.cc_show_system_stats,
-        "CcShowFooterShortcuts" => cfg.cc_show_footer_shortcuts = !cfg.cc_show_footer_shortcuts,
-        "CombinePinnedAndRunning" => cfg.combine_pinned_and_running = !cfg.combine_pinned_and_running,
-        "GroupSameAppWindows" => cfg.group_same_app_windows = !cfg.group_same_app_windows,
-        "ShowWindowTitles" => cfg.show_window_titles = !cfg.show_window_titles,
-        "MiddleClickOpensNewInstance" => cfg.middle_click_opens_new_instance = !cfg.middle_click_opens_new_instance,
-        "ShowDate" => cfg.show_date = !cfg.show_date,
-        "ShowSeconds" => cfg.show_seconds = !cfg.show_seconds,
         _ => {}
     }
 }
 
 fn apply_slider_value(cfg: &mut TaskbarConfig, id: &str, val: f64) {
     match id {
+        // Unified Dock Size automatically scales item_height & icon_size cleanly in proportion!
         "BarHeight" => {
-            cfg.bar_height = val.round().clamp(36.0, 76.0);
-            if cfg.item_height > cfg.bar_height - 6.0 {
-                cfg.item_height = (cfg.bar_height - 6.0).max(26.0);
-            }
-            if cfg.icon_size > cfg.item_height - 6.0 {
-                cfg.icon_size = (cfg.item_height - 6.0).max(16.0);
-            }
+            let h = val.round().clamp(38.0, 64.0);
+            cfg.bar_height = h;
+            cfg.item_height = (h - 12.0).clamp(28.0, 52.0);
+            cfg.icon_size = (h * 0.5).round().clamp(20.0, 34.0);
         }
-        "CornerRadius" => cfg.corner_radius = val.round().clamp(0.0, 28.0),
-        "VerticalMargin" => cfg.vertical_margin = val.round().clamp(0.0, 24.0),
-        "HomeIndicatorWidth" => cfg.home_indicator_width = val.round().clamp(72.0, 260.0),
-        "AutoHideDelayMs" => cfg.auto_hide_delay_ms = val.round().clamp(150.0, 1500.0) as i32,
-        "MediaPanelWidth" => cfg.media_panel_width = val.round().clamp(180.0, 340.0),
-        "GlassSheenIntensity" => cfg.glass_sheen_intensity = (val * 100.0).round() / 100.0,
+        "HomeIndicatorWidth" => cfg.home_indicator_width = val.round().clamp(80.0, 240.0),
         "BackgroundOpacity" => cfg.background_opacity = (val * 100.0).round() / 100.0,
-        "BorderThickness" => cfg.border_thickness = (val * 10.0).round() / 10.0,
-        "AnimationDurationMs" => cfg.animation_duration_ms = val.round().clamp(100.0, 420.0),
-        "ControlCenterWidth" => cfg.control_center_width = val.round().clamp(310.0, 460.0),
-        "ControlCenterCornerRadius" => cfg.control_center_corner_radius = val.round().clamp(10.0, 30.0),
-        "IconSize" => cfg.icon_size = val.round().clamp(16.0, (cfg.bar_height - 10.0).max(18.0)),
-        "ItemHeight" => cfg.item_height = val.round().clamp(26.0, (cfg.bar_height - 4.0).max(28.0)),
-        "ItemSpacing" => cfg.item_spacing = val.round().clamp(1.0, 14.0),
+        "CornerRadius" => cfg.corner_radius = val.round().clamp(0.0, 24.0),
         _ => {}
     }
 }

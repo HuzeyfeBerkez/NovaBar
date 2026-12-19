@@ -1,4 +1,4 @@
-# NovaBar (Rust v2.1)
+# NovaBar (Rust v2.2)
 
 Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition** ile sıfırdan yazılmış, ultra hafif (**~14 MB RAM**, **~%0.01 boşta CPU**, **<1 MB tek parça `.exe`**, sıfır .NET bağımlılığı), 120 FPS akıcı animasyonlu **Liquid Glass Dock + iOS Kontrol Merkezi** uygulaması.
 
@@ -7,8 +7,8 @@ Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition
 ## İndirme ve Kurulum (PowerShell veya .NET Gerekmez!)
 
 1. **[GitHub Releases sayfasına](https://github.com/HuzeyfeBerkez/NovaBar/releases/latest)** gidin.
-2. **`NovaBar-v2.1.0-win-x64.exe`** dosyasını indirin *(sadece **~935 KB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
-3. İndirdiğiniz `NovaBar-v2.1.0-win-x64.exe` dosyasına **sağ tıklayıp → "Yönetici olarak çalıştır"** seçeneğini seçin.
+2. **`NovaBar-v2.2.0-win-x64.exe`** dosyasını indirin *(sadece **~934 KB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
+3. İndirdiğiniz `NovaBar-v2.2.0-win-x64.exe` dosyasına **sağ tıklayıp → "Yönetici olarak çalıştır"** seçeneğini seçin.
    - *Neden yönetici olarak?* Yönetici izinli çalışan oyun ve uygulamalarda pencere küçültme/odaklama, tam ekran algılama ve arka plan tepsi menülerinin eksiksiz çalışması için önerilir.
 4. **Windows SmartScreen uyarısı çıkarsa:**
    - Açık kaynaklı ve imzasız yeni bir uygulama olduğu için Windows *"Windows kişisel bilgisayarınızı korudu"* uyarısı gösterebilir.
