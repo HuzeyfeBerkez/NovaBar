@@ -79,6 +79,8 @@ pub struct DockWindow {
     pub media_panel_rect_dip: Option<RectF>,
     /// Per-icon smooth 120fps hover animation progress (0.0 .. 1.0)
     pub hover_lerp: HashMap<String, f32>,
+    /// Per-widget smooth hover alpha fade (Start, Volume, Tray, Clock, Media buttons, etc.)
+    pub widget_hover_lerp: HashMap<u8, f32>,
     /// Per-icon smooth horizontal slide position for drag-and-drop reordering
     pub slot_visual_x: HashMap<String, f32>,
     pub last_anim_tick: Instant,
@@ -123,6 +125,7 @@ impl DockWindow {
             main_dock_rect_dip: RectF::default(),
             media_panel_rect_dip: None,
             hover_lerp: HashMap::new(),
+            widget_hover_lerp: HashMap::new(),
             slot_visual_x: HashMap::new(),
             last_anim_tick: Instant::now(),
         })
@@ -147,46 +150,134 @@ impl DockWindow {
         self.reveal_anim_start = Instant::now();
     }
 
-    pub fn needs_animation(&self) -> bool {
+    fn hover_target_for_index(&self, idx: usize) -> f32 {
+        match self.hover_action {
+            Some(DockAction::TaskItem(h)) => {
+                if idx == h {
+                    1.0
+                } else if (idx as isize - h as isize).abs() == 1 {
+                    0.32 // Gentle macOS Dock neighbor wave
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn hovered_widget_code(&self) -> Option<u8> {
+        self.hover_action.as_ref().and_then(widget_hover_code)
+    }
+
+    pub fn needs_animation(&self, items: &[TaskbarItem]) -> bool {
         let target = if self.target_revealed { 1.0 } else { 0.0 };
-        if (self.reveal_progress - target).abs() > 0.003 {
+        if (self.reveal_progress - target).abs() > 0.002 {
             return true;
         }
-        // Keep 120fps timer running while any icon hover lift is mid-transition
-        for &v in self.hover_lerp.values() {
-            if v > 0.01 && v < 0.99 {
+        // Check EVERY dock item against its LIVE target (fixes frozen/stuck hover bug!)
+        for (i, it) in items.iter().enumerate() {
+            let tgt = self.hover_target_for_index(i);
+            let cur = self.hover_lerp.get(&it.key).copied().unwrap_or(0.0);
+            if (cur - tgt).abs() > 0.004 {
+                return true;
+            }
+        }
+        for (k, &v) in &self.hover_lerp {
+            if v > 0.004 && !items.iter().any(|it| &it.key == k) {
+                return true;
+            }
+        }
+        // Check widget hover fades
+        let hw = self.hovered_widget_code();
+        if let Some(code) = hw {
+            if self.widget_hover_lerp.get(&code).copied().unwrap_or(0.0) < 0.995 {
+                return true;
+            }
+        }
+        for (&code, &v) in &self.widget_hover_lerp {
+            let tgt = if hw == Some(code) { 1.0 } else { 0.0 };
+            if (v - tgt).abs() > 0.004 {
                 return true;
             }
         }
         false
     }
 
-    /// Advances smooth per-icon hover interpolation using frame-rate-independent exponential damping.
-    pub fn step_micro_animations(&mut self, items: &[TaskbarItem]) -> bool {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
-        self.last_anim_tick = now;
-        let alpha = 1.0 - (-22.0 * dt).exp();
-        let hovered_key = match self.hover_action {
-            Some(DockAction::TaskItem(i)) => items.get(i).map(|it| it.key.as_str()),
-            _ => None,
-        };
+    /// Ensures hover never stays stuck even if Windows drops WM_MOUSELEAVE on a fast mouse swipe.
+    pub fn verify_cursor_still_inside(&mut self, is_dragging: bool) -> bool {
+        if is_dragging || self.hover_action.is_none() {
+            return false;
+        }
+        let pt = win32::get_cursor_pos();
+        let inside = pt.x >= self.win_x_px
+            && pt.x < self.win_x_px + self.win_w_px
+            && pt.y >= self.win_y_px
+            && pt.y < self.win_y_px + self.win_h_px;
+        if !inside {
+            self.hover_action = None;
+            self.last_anim_tick = Instant::now();
+            return true;
+        }
+        false
+    }
 
-        let mut moved = false;
-        for it in items {
-            let target = if hovered_key == Some(it.key.as_str()) { 1.0 } else { 0.0 };
+    /// Advances smooth 120 FPS per-icon macOS wave hover, widget hover fades, and drag-slot gliding.
+    pub fn step_micro_animations(&mut self, items: &[TaskbarItem], is_dragging: bool) -> bool {
+        let mut moved = self.verify_cursor_still_inside(is_dragging);
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.04);
+        self.last_anim_tick = now;
+
+        // Snappy macOS-style spring-like exponential ease (~20/sec)
+        let alpha_up = 1.0 - (-22.0 * dt).exp();
+        let alpha_down = 1.0 - (-17.0 * dt).exp();
+
+        for (i, it) in items.iter().enumerate() {
+            let target = self.hover_target_for_index(i);
             let cur = self.hover_lerp.entry(it.key.clone()).or_insert(0.0);
-            if (*cur - target).abs() > 0.004 {
-                *cur += (target - *cur) * alpha;
-                if (*cur - target).abs() <= 0.008 {
+            let diff = target - *cur;
+            if diff.abs() > 0.003 {
+                let a = if diff > 0.0 { alpha_up } else { alpha_down };
+                *cur += diff * a;
+                if (target - *cur).abs() <= 0.004 {
                     *cur = target;
                 }
                 moved = true;
             }
         }
-        if self.hover_lerp.len() > items.len() + 24 {
-            self.hover_lerp.retain(|_, v| *v > 0.005);
+        // Decay & prune closed items
+        self.hover_lerp.retain(|k, v| {
+            if items.iter().any(|it| &it.key == k) {
+                true
+            } else {
+                *v *= 1.0 - alpha_down;
+                if *v > 0.005 {
+                    moved = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        });
+
+        // Smooth widget hover background fades
+        let hw = self.hovered_widget_code();
+        if let Some(code) = hw {
+            self.widget_hover_lerp.entry(code).or_insert(0.0);
         }
+        for (&code, val) in self.widget_hover_lerp.iter_mut() {
+            let target = if hw == Some(code) { 1.0 } else { 0.0 };
+            let diff = target - *val;
+            if diff.abs() > 0.003 {
+                *val += diff * alpha_up;
+                if (target - *val).abs() <= 0.004 {
+                    *val = target;
+                }
+                moved = true;
+            }
+        }
+        self.widget_hover_lerp.retain(|&c, v| hw == Some(c) || *v > 0.004);
+
         moved
     }
 
@@ -460,8 +551,8 @@ impl DockWindow {
             bar_h,
             mod_sp,
             dock_op,
-            self.hover_action.as_ref(),
             &self.hover_lerp,
+            &self.widget_hover_lerp,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -481,8 +572,8 @@ impl DockWindow {
             bar_h,
             mod_sp,
             dock_op,
-            self.hover_action.as_ref(),
             &self.hover_lerp,
+            &self.widget_hover_lerp,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -509,8 +600,8 @@ impl DockWindow {
             bar_h,
             mod_sp,
             dock_op,
-            self.hover_action.as_ref(),
             &self.hover_lerp,
+            &self.widget_hover_lerp,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -527,7 +618,7 @@ impl DockWindow {
                 corner_r.max(12.0),
                 &status.media,
                 dock_op,
-                self.hover_action.as_ref(),
+                &self.widget_hover_lerp,
                 &mut self.hit_regions,
             );
         } else {
@@ -679,6 +770,30 @@ fn measure_zone_width(
     sum
 }
 
+fn widget_hover_code(act: &DockAction) -> Option<u8> {
+    match act {
+        DockAction::Start => Some(1),
+        DockAction::SystemTray => Some(2),
+        DockAction::Volume => Some(3),
+        DockAction::Network => Some(4),
+        DockAction::Battery => Some(5),
+        DockAction::ControlCenter => Some(6),
+        DockAction::Clock => Some(7),
+        DockAction::Settings => Some(8),
+        DockAction::ShowDesktop => Some(9),
+        DockAction::MediaPrev => Some(10),
+        DockAction::MediaPlayPause => Some(11),
+        DockAction::MediaNext => Some(12),
+        DockAction::TaskItem(_) => None,
+    }
+}
+
+fn widget_hov(map: &HashMap<u8, f32>, act: &DockAction) -> f32 {
+    widget_hover_code(act)
+        .and_then(|c| map.get(&c).copied())
+        .unwrap_or(0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_zone(
     surf: &DCompSurface,
@@ -693,8 +808,8 @@ fn render_zone(
     bar_h: f32,
     mod_sp: f32,
     op: f32,
-    hover: Option<&DockAction>,
     hover_lerp: &HashMap<String, f32>,
+    widget_hover_lerp: &HashMap<u8, f32>,
     drag_visual: Option<DragVisual>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
@@ -712,9 +827,9 @@ fn render_zone(
         match id.as_str() {
             widget_ids::START_BUTTON => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                let hov = hover == Some(&DockAction::Start);
-                if hov {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::Start);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 let glyph = if cfg.start_button_icon_glyph.trim().is_empty() {
                     "\u{E700}"
@@ -759,15 +874,13 @@ fn render_zone(
                     let rect = RectF::new(*cursor_x, iy, iw, item_h);
                     let act = DockAction::TaskItem(idx);
                     let is_dragged_slot = drag_visual.map(|d| d.item_idx == idx).unwrap_or(false);
-                    let hov = !is_dragged_slot && hover == Some(&act);
 
                     if is_dragged_slot {
-                        // Subtle translucent slot placeholder where the dragged app will drop
                         fill_rounded_rect(dc, rect.inset(2.0), btn_r, pal.accent.with_alpha(0.14 * op));
                         stroke_rounded_rect(dc, rect.inset(2.5), (btn_r - 0.5).max(0.0), pal.accent.with_alpha(0.42 * op), 1.0);
                         floating_drag = Some((rect, it));
                     } else {
-                        let hov_t = hover_lerp.get(&it.key).copied().unwrap_or(if hov { 1.0 } else { 0.0 });
+                        let hov_t = hover_lerp.get(&it.key).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                         if it.is_active {
                             let bg = if cfg.active_indicator == IndicatorStyle::BackgroundGlow {
                                 pal.accent.with_alpha(0.32 * op)
@@ -777,18 +890,18 @@ fn render_zone(
                             fill_rounded_rect(dc, rect, btn_r, bg);
                             stroke_rounded_rect(dc, rect.inset(0.5), (btn_r - 0.5).max(0.0), pal.border.scale_alpha(0.45 * op), 0.9);
                         } else if hov_t > 0.01 {
-                            fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * hov_t));
+                            fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * hov_t * 0.95));
                         }
 
-                        // Silky 120fps interpolated hover scale & lift
-                        let lift = if cfg.hover_scale_animation { 2.2 * hov_t } else { 0.0 };
+                        // Buttery 120fps macOS Dock wave lift & scale
+                        let lift = if cfg.hover_scale_animation { 3.2 * hov_t } else { 0.0 };
                         let draw_sz = icon_sz + lift * 1.45;
                         let ix = if cfg.show_window_titles && it.is_running {
                             rect.x + 8.0
                         } else {
                             rect.x + (rect.w - draw_sz) * 0.5
                         };
-                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - lift * 0.5;
+                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - lift * 0.65;
                         let icon_rect = RectF::new(ix, icon_y, draw_sz, draw_sz);
 
                         if let Some(ref bmp) = it.icon {
@@ -813,7 +926,6 @@ fn render_zone(
                             );
                         }
 
-                        // Running / Active indicator pill or dot
                         if it.is_running {
                             let ind_y = rect.y + rect.h - 3.5;
                             match cfg.active_indicator {
@@ -839,7 +951,6 @@ fn render_zone(
                     *cursor_x += iw + item_sp;
                 }
 
-                // Draw the dragged icon floating smoothly on top right under the cursor!
                 let items_end_x = (*cursor_x - item_sp).max(items_start_x + 34.0);
                 if let (Some(dv), Some((slot_r, it))) = (drag_visual, floating_drag) {
                     let min_cx = items_start_x + slot_r.w * 0.5;
@@ -847,13 +958,13 @@ fn render_zone(
                     let clamped_cx = dv.cursor_x_dip.clamp(min_cx, max_cx);
                     let lift_r = RectF::new(
                         clamped_cx - slot_r.w * 0.5,
-                        slot_r.y - 3.0,
+                        slot_r.y - 3.5,
                         slot_r.w,
                         slot_r.h,
                     );
                     fill_rounded_rect(dc, lift_r, btn_r + 1.0, pal.active_bg.scale_alpha(1.25 * op));
                     stroke_rounded_rect(dc, lift_r.inset(0.5), btn_r, pal.accent.with_alpha(0.75 * op), 1.1);
-                    let draw_sz = icon_sz + 3.0;
+                    let draw_sz = icon_sz + 3.5;
                     let icon_rect = RectF::new(
                         lift_r.x + (lift_r.w - draw_sz) * 0.5,
                         lift_r.y + (lift_r.h - draw_sz) * 0.5,
@@ -870,8 +981,9 @@ fn render_zone(
             }
             widget_ids::SYSTEM_TRAY => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::SystemTray) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::SystemTray);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 draw_glyph(dc, gfx, "\u{E70E}", rect, pal.text.scale_alpha(0.9 * op), 11.5);
                 hits.push(HitRegion { rect, action: DockAction::SystemTray });
@@ -879,8 +991,9 @@ fn render_zone(
             }
             widget_ids::SYSTEM_VOLUME => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::Volume) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::Volume);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 let col = if status.is_muted { pal.muted } else { pal.text };
                 draw_glyph(dc, gfx, status.volume_glyph, rect, col.scale_alpha(op), 14.5);
@@ -889,8 +1002,9 @@ fn render_zone(
             }
             widget_ids::NETWORK_STATUS => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::Network) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::Network);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 let col = if status.network.is_online { pal.text } else { pal.muted };
                 draw_glyph(dc, gfx, status.network.glyph, rect, col.scale_alpha(op), 14.5);
@@ -899,8 +1013,9 @@ fn render_zone(
             }
             widget_ids::BATTERY_STATUS => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::Battery) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::Battery);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 draw_glyph(dc, gfx, status.battery.glyph, RectF::new(rect.x + 2.0, rect.y, 20.0, rect.h), pal.text.scale_alpha(op), 13.5);
                 draw_text(
@@ -921,18 +1036,19 @@ fn render_zone(
             }
             widget_ids::CONTROL_CENTER => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::ControlCenter) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::ControlCenter);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
-                // iOS-style Control Center toggle glyph
                 draw_glyph(dc, gfx, "\u{E9E9}", rect, pal.text.scale_alpha(op), 14.5);
                 hits.push(HitRegion { rect, action: DockAction::ControlCenter });
                 *cursor_x += w + sp;
             }
             widget_ids::CLOCK => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::Clock) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::Clock);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 let now = win32::local_now();
                 let time_str = if cfg.show_seconds {
@@ -988,8 +1104,9 @@ fn render_zone(
             }
             widget_ids::SETTINGS_BUTTON => {
                 let rect = RectF::new(*cursor_x, btn_y, w, btn_h);
-                if hover == Some(&DockAction::Settings) {
-                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                let ht = widget_hov(widget_hover_lerp, &DockAction::Settings);
+                if ht > 0.01 {
+                    fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * ht));
                 }
                 draw_glyph(dc, gfx, "\u{E713}", rect, pal.text.scale_alpha(0.9 * op), 14.0);
                 hits.push(HitRegion { rect, action: DockAction::Settings });
@@ -997,11 +1114,13 @@ fn render_zone(
             }
             widget_ids::SHOW_DESKTOP => {
                 let rect = RectF::new(*cursor_x, btn_y + 4.0, 6.0, btn_h - 8.0);
-                let col = if hover == Some(&DockAction::ShowDesktop) {
-                    pal.accent.scale_alpha(op)
-                } else {
-                    pal.border.scale_alpha(0.75 * op)
-                };
+                let ht = widget_hov(widget_hover_lerp, &DockAction::ShowDesktop);
+                let col = Rgba::new(
+                    lerp(pal.border.r, pal.accent.r, ht),
+                    lerp(pal.border.g, pal.accent.g, ht),
+                    lerp(pal.border.b, pal.accent.b, ht),
+                    lerp(pal.border.a * 0.75, pal.accent.a, ht) * op,
+                );
                 fill_rounded_rect(dc, rect, 3.0, col);
                 hits.push(HitRegion { rect: RectF::new(*cursor_x - 2.0, btn_y, 12.0, btn_h), action: DockAction::ShowDesktop });
                 *cursor_x += w + sp;
@@ -1020,7 +1139,7 @@ fn render_floating_media_panel(
     radius: f32,
     media: &MediaState,
     op: f32,
-    hover: Option<&DockAction>,
+    widget_hover_lerp: &HashMap<u8, f32>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
     let dc = &surf.dc;
@@ -1035,7 +1154,6 @@ fn render_floating_media_panel(
         draw_glyph(dc, gfx, "\u{E8D6}", art_rect, pal.accent.scale_alpha(0.9 * op), 15.0);
     }
 
-    // Media transport buttons on right
     let btn_sz = 24.0;
     let by = rect.y + (rect.h - btn_sz) * 0.5;
     let next_r = RectF::new(rect.x + rect.w - btn_sz - 7.0, by, btn_sz, btn_sz);
@@ -1078,12 +1196,17 @@ fn render_floating_media_panel(
         (next_r, "\u{E893}", DockAction::MediaNext, false),
     ];
     for (br, glyph, act, is_play) in btns {
-        let hov = hover == Some(&act);
+        let ht = widget_hov(widget_hover_lerp, &act);
         if is_play {
-            let bg = if hov { pal.accent.with_alpha(0.35 * op) } else { pal.hover.scale_alpha(0.9 * op) };
+            let bg = Rgba::new(
+                lerp(pal.hover.r, pal.accent.r, ht),
+                lerp(pal.hover.g, pal.accent.g, ht),
+                lerp(pal.hover.b, pal.accent.b, ht),
+                lerp(pal.hover.a * 0.9, 0.42, ht) * op,
+            );
             fill_rounded_rect(dc, br, 12.0, bg);
-        } else if hov {
-            fill_rounded_rect(dc, br, 12.0, pal.hover.scale_alpha(op));
+        } else if ht > 0.01 {
+            fill_rounded_rect(dc, br, 12.0, pal.hover.scale_alpha(op * ht));
         }
         draw_glyph(dc, gfx, glyph, br, pal.text.scale_alpha(op), if is_play { 11.5 } else { 10.5 });
         hits.push(HitRegion { rect: br, action: act });

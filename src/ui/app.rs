@@ -513,7 +513,8 @@ impl AppController {
         let needed = self.genie.is_animating()
             || self.context_menu.needs_animation()
             || self.flyout.needs_animation()
-            || self.docks.iter().any(|d| d.needs_animation());
+            || self.settings.needs_animation(&self.cfg)
+            || self.docks.iter().any(|d| d.needs_animation(&self.items));
         self.set_anim_timer(needed);
     }
 
@@ -621,7 +622,10 @@ impl AppController {
                         self.settings.set_tab(tab);
                     }
                 }
-                "--open-settings" => self.settings.open(&self.gfx, &self.cfg),
+                "--open-settings" => {
+                    self.settings.open(&self.gfx, &self.cfg);
+                    self.ensure_anim_timer();
+                }
                 "--open-control-center" => self.toggle_flyout(FlyoutKind::ControlCenter, anchor.0, anchor.1),
                 "--open-volume" => self.toggle_flyout(FlyoutKind::Volume, anchor.0, anchor.1),
                 "--open-network" => self.toggle_flyout(FlyoutKind::Network, anchor.0, anchor.1),
@@ -643,13 +647,17 @@ impl AppController {
             let data = self.flyout_data();
             self.flyout.tick_and_render(&self.gfx, &self.cfg, &data);
         }
+        if !self.settings.hwnd.is_invalid() && self.settings.needs_animation(&self.cfg) {
+            self.settings.tick_and_render(&self.gfx, &self.cfg);
+        }
         let any_open = self.has_any_flyout_open();
+        let is_dragging = self.drag.is_some();
         let mut dock_changed = false;
         for d in &mut self.docks {
             if d.update_auto_hide(&self.cfg, any_open) {
                 dock_changed = true;
             }
-            if d.step_micro_animations(&self.items) {
+            if d.step_micro_animations(&self.items, is_dragging) {
                 dock_changed = true;
             }
         }
@@ -697,7 +705,11 @@ impl AppController {
 
         if !self.all_hidden_idle {
             let any_open = self.has_any_flyout_open();
+            let is_dragging = self.drag.is_some();
             for d in &mut self.docks {
+                if d.verify_cursor_still_inside(is_dragging) {
+                    need_dock_redraw = true;
+                }
                 if d.update_auto_hide(&self.cfg, any_open) {
                     need_dock_redraw = true;
                 }
@@ -902,6 +914,7 @@ impl AppController {
                 if button == 0 {
                     self.flyout.destroy_immediately();
                     self.settings.open(&self.gfx, &self.cfg);
+                    self.ensure_anim_timer();
                 }
             }
             DockAction::SystemTray => {
@@ -1089,6 +1102,7 @@ impl AppController {
             }
             ContextMenuAction::OpenSettings => {
                 self.settings.open(&self.gfx, &self.cfg);
+                self.ensure_anim_timer();
             }
             ContextMenuAction::ToggleAutoHide => {
                 self.cfg.auto_hide = !self.cfg.auto_hide;
@@ -1176,6 +1190,7 @@ impl AppController {
             FlyoutAction::OpenNovaSettings => {
                 self.flyout.destroy_immediately();
                 self.settings.open(&self.gfx, &self.cfg);
+                self.ensure_anim_timer();
                 return;
             }
             FlyoutAction::MediaPrev => self.media_ctrl.previous(),
@@ -1420,7 +1435,10 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     app.apply_fullscreen_visibility();
                     app.apply_native_taskbar_and_work_area();
                 }
-                HK_OPEN_SETTINGS => app.settings.open(&app.gfx, &app.cfg),
+                HK_OPEN_SETTINGS => {
+                    app.settings.open(&app.gfx, &app.cfg);
+                    app.ensure_anim_timer();
+                }
                 HK_EXIT_RESTORE => {
                     app.set_anim_timer(false);
                     WORKER_STOP.store(true, Ordering::Relaxed);
@@ -1597,6 +1615,13 @@ unsafe extern "system" fn ctx_menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_MOUSEMOVE => {
                 let x = loword_i16(lparam);
                 let y = hiword_i16(lparam);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
                 with_app(|app| app.context_menu.on_mouse_move(x, y, &app.gfx, &app.cfg));
                 return LRESULT(0);
             }
@@ -1639,11 +1664,25 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             WM_MOUSEMOVE => {
                 let x = loword_i16(lparam);
                 let y = hiword_i16(lparam);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
                 with_app(|app| {
                     let data = app.flyout_data();
                     if let Some((act, frac)) = app.flyout.on_mouse_move(x, y, &app.gfx, &app.cfg, &data) {
                         app.execute_flyout_action(act, frac);
                     }
+                });
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                with_app(|app| {
+                    let data = app.flyout_data();
+                    app.flyout.on_mouse_leave(&app.gfx, &app.cfg, &data);
                 });
                 return LRESULT(0);
             }
@@ -1688,9 +1727,28 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             WM_MOUSEMOVE => {
                 let x = loword_i16(lparam);
                 let y = hiword_i16(lparam);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
                 with_app(|app| {
-                    if app.settings.on_mouse_move(x, y, &app.gfx, &mut app.cfg) {
+                    let (dock_dirty, anim) = app.settings.on_mouse_move(x, y, &app.gfx, &mut app.cfg);
+                    if dock_dirty {
                         app.render_all_docks();
+                    }
+                    if anim {
+                        app.ensure_anim_timer();
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                with_app(|app| {
+                    if app.settings.on_mouse_leave(&app.gfx, &app.cfg) {
+                        app.ensure_anim_timer();
                     }
                 });
                 return LRESULT(0);
@@ -1700,9 +1758,13 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 let y = hiword_i16(lparam);
                 with_app(|app| {
                     let prev_all_mons = app.cfg.show_on_all_monitors;
-                    if app.settings.on_mouse_down(x, y, &app.gfx, &mut app.cfg) {
+                    let (changed, need_anim) = app.settings.on_mouse_down(x, y, &app.gfx, &mut app.cfg);
+                    if changed {
                         let rebuild = prev_all_mons != app.cfg.show_on_all_monitors;
                         app.save_config_and_apply(rebuild);
+                    }
+                    if need_anim {
+                        app.ensure_anim_timer();
                     }
                 });
                 return LRESULT(0);
@@ -1717,11 +1779,18 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
-                with_app(|app| app.settings.on_mouse_wheel(delta, &app.gfx, &app.cfg));
+                with_app(|app| {
+                    if app.settings.on_mouse_wheel(delta) {
+                        app.ensure_anim_timer();
+                    }
+                });
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                with_app(|app| app.settings.close());
+                with_app(|app| {
+                    app.settings.begin_close();
+                    app.ensure_anim_timer();
+                });
                 return LRESULT(0);
             }
             _ => {}

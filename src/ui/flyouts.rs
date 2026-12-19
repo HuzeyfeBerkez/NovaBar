@@ -485,6 +485,13 @@ impl FlyoutHost {
         self.dragging_slider = None;
     }
 
+    pub fn on_mouse_leave(&mut self, gfx: &GfxContext, cfg: &TaskbarConfig, data: &FlyoutData) {
+        if self.hover_idx.is_some() {
+            self.hover_idx = None;
+            self.render(gfx, cfg, data);
+        }
+    }
+
     pub fn on_mouse_wheel(&mut self, delta: i32, gfx: &GfxContext, cfg: &TaskbarConfig, data: &FlyoutData) {
         if self.max_scroll_y > 0.5 {
             self.scroll_y = (self.scroll_y - (delta as f32 / 120.0) * 34.0).clamp(0.0, self.max_scroll_y);

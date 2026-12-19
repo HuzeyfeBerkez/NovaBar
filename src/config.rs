@@ -404,15 +404,7 @@ impl TaskbarConfig {
     }
 
     pub fn theme_presets() -> &'static [&'static str] {
-        &[
-            "Liquid Glass",
-            "Liquid Glass Light",
-            "Obsidian Glass",
-            "Pitch Black OLED",
-            "Frost Light",
-            "Neon Cyber",
-            "Minimal Transparent",
-        ]
+        &["Liquid Glass", "Soft Dark"]
     }
 
     pub fn apply_theme_preset(&mut self, preset: &str) {
@@ -425,91 +417,30 @@ impl TaskbarConfig {
                 self.background_color_hex = "#131824".into();
                 self.background_opacity = 0.72;
                 self.border_color_hex = "#52FFFFFF".into();
+                self.border_thickness = 1.0;
                 self.accent_color_hex = "#58A6FF".into();
                 self.text_color_hex = "#F5F8FF".into();
                 self.muted_text_color_hex = "#A7B4CC".into();
                 self.hover_color_hex = "#24FFFFFF".into();
                 self.active_item_background_hex = "#2EFFFFFF".into();
             }
-            "Liquid Glass Light" => {
-                self.backdrop = BackdropStyle::TranslucentGlass;
-                self.enable_liquid_glass = true;
-                self.glass_sheen_intensity = 0.42;
-                self.background_color_hex = "#EAF0FA".into();
-                self.background_opacity = 0.78;
-                self.border_color_hex = "#88FFFFFF".into();
-                self.accent_color_hex = "#2563EB".into();
-                self.text_color_hex = "#111827".into();
-                self.muted_text_color_hex = "#475569".into();
-                self.hover_color_hex = "#1A000000".into();
-                self.active_item_background_hex = "#26000000".into();
-            }
-            "Obsidian Glass" => {
-                self.backdrop = BackdropStyle::TranslucentGlass;
-                self.enable_liquid_glass = true;
-                self.glass_sheen_intensity = 0.25;
-                self.background_color_hex = "#14171F".into();
-                self.background_opacity = 0.84;
-                self.border_color_hex = "#34FFFFFF".into();
-                self.accent_color_hex = "#4F9CFF".into();
-                self.text_color_hex = "#F3F5FA".into();
-                self.muted_text_color_hex = "#9AA4B8".into();
-                self.hover_color_hex = "#24FFFFFF".into();
-                self.active_item_background_hex = "#2CFFFFFF".into();
-            }
-            "Pitch Black OLED" => {
+            "Soft Dark" => {
                 self.backdrop = BackdropStyle::Solid;
                 self.enable_liquid_glass = false;
-                self.glass_sheen_intensity = 0.0;
-                self.background_color_hex = "#060709".into();
-                self.background_opacity = 0.96;
-                self.border_color_hex = "#22FFFFFF".into();
-                self.accent_color_hex = "#00E5A3".into();
-                self.text_color_hex = "#FFFFFF".into();
-                self.muted_text_color_hex = "#8D96A8".into();
-                self.hover_color_hex = "#1EFFFFFF".into();
-                self.active_item_background_hex = "#2AFFFFFF".into();
+                self.glass_sheen_intensity = 0.06;
+                self.background_color_hex = "#16181D".into();
+                self.background_opacity = 0.94;
+                self.border_color_hex = "#2AFFFFFF".into();
+                self.border_thickness = 1.0;
+                self.accent_color_hex = "#8AB4F8".into();
+                self.text_color_hex = "#F2F4F8".into();
+                self.muted_text_color_hex = "#959EAD".into();
+                self.hover_color_hex = "#1CFFFFFF".into();
+                self.active_item_background_hex = "#28FFFFFF".into();
             }
-            "Frost Light" => {
-                self.backdrop = BackdropStyle::AcrylicBlur;
-                self.enable_liquid_glass = true;
-                self.glass_sheen_intensity = 0.35;
-                self.background_color_hex = "#EEF2F8".into();
-                self.background_opacity = 0.82;
-                self.border_color_hex = "#45000000".into();
-                self.accent_color_hex = "#2563EB".into();
-                self.text_color_hex = "#111827".into();
-                self.muted_text_color_hex = "#4B5563".into();
-                self.hover_color_hex = "#18000000".into();
-                self.active_item_background_hex = "#24000000".into();
+            _ => {
+                self.apply_theme_preset("Liquid Glass");
             }
-            "Neon Cyber" => {
-                self.backdrop = BackdropStyle::TranslucentGlass;
-                self.enable_liquid_glass = true;
-                self.glass_sheen_intensity = 0.32;
-                self.background_color_hex = "#0E0B1E".into();
-                self.background_opacity = 0.82;
-                self.border_color_hex = "#66B44CFF".into();
-                self.accent_color_hex = "#D946EF".into();
-                self.text_color_hex = "#F8FAFC".into();
-                self.muted_text_color_hex = "#A78BFA".into();
-                self.hover_color_hex = "#28D946EF".into();
-                self.active_item_background_hex = "#3AD946EF".into();
-            }
-            "Minimal Transparent" => {
-                self.backdrop = BackdropStyle::TranslucentGlass;
-                self.enable_liquid_glass = true;
-                self.glass_sheen_intensity = 0.28;
-                self.background_color_hex = "#0F1117".into();
-                self.background_opacity = 0.45;
-                self.border_color_hex = "#34FFFFFF".into();
-                self.accent_color_hex = "#60A5FA".into();
-                self.text_color_hex = "#FFFFFF".into();
-                self.muted_text_color_hex = "#CBD5E1".into();
-                self.hover_color_hex = "#26FFFFFF".into();
-                self.active_item_background_hex = "#32FFFFFF".into();
-            }
-            _ => {}
         }
     }
 

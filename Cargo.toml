@@ -1,6 +1,6 @@
 [package]
 name = "NovaBar"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Ultra-lightweight native Rust Liquid Glass Dock & iOS Control Center for Windows 10/11"
 
