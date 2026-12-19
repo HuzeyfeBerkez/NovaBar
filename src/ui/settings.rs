@@ -1471,8 +1471,8 @@ fn apply_slider_value(cfg: &mut TaskbarConfig, id: &str, val: f64) {
         "BarHeight" => {
             let h = val.round().clamp(38.0, 64.0);
             cfg.bar_height = h;
-            cfg.item_height = (h - 12.0).clamp(28.0, 52.0);
-            cfg.icon_size = (h * 0.5).round().clamp(20.0, 34.0);
+            cfg.item_height = (h - 10.0).clamp(28.0, 54.0);
+            cfg.icon_size = (h - 18.0).round().clamp(18.0, 34.0);
         }
         "HomeIndicatorWidth" => cfg.home_indicator_width = val.round().clamp(80.0, 240.0),
         "BackgroundOpacity" => cfg.background_opacity = (val * 100.0).round() / 100.0,
