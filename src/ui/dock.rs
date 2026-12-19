@@ -858,9 +858,8 @@ fn render_zone(
             widget_ids::TASK_ITEMS | widget_ids::PINNED_APPS | widget_ids::RUNNING_APPS => {
                 let item_sp = (cfg.item_spacing as f32).clamp(1.0, 18.0);
                 let item_h = (cfg.item_height as f32).clamp(26.0, (bar_h - 4.0).max(28.0));
-                let iy = dock_y + (bar_h - item_h) * 0.5 - 1.0;
-                // Reserve generous breathing space below the icon so the running dot/pill NEVER overlaps!
-                let max_icon_for_bar = (bar_h - 17.0).max(16.0);
+                let iy = dock_y + (bar_h - item_h) * 0.5;
+                let max_icon_for_bar = (bar_h - 13.0).max(16.0);
                 let icon_sz = (cfg.icon_size as f32).clamp(16.0, max_icon_for_bar);
 
                 let mut floating_drag: Option<(RectF, &TaskbarItem)> = None;
@@ -903,7 +902,7 @@ fn render_zone(
                         } else {
                             rect.x + (rect.w - draw_sz) * 0.5
                         };
-                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - 2.2 - lift * 0.65;
+                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - 1.2 - lift * 0.65;
                         let icon_rect = RectF::new(ix, icon_y, draw_sz, draw_sz);
 
                         if let Some(ref bmp) = it.icon {
@@ -929,8 +928,9 @@ fn render_zone(
                         }
 
                         if it.is_running {
-                            // Anchor indicator cleanly near the bottom of the dock with guaranteed spacing below every icon
-                            let ind_y = (dock_y + bar_h - 3.6).max(icon_rect.y + icon_rect.h + 4.5);
+                            // Crisp, balanced ~2.5-3px gap directly under the icon (resting inside dock, not on bottom rim)
+                            let rest_icon_bottom = rect.y + (rect.h + icon_sz) * 0.5 - 1.2;
+                            let ind_y = (rest_icon_bottom + 3.2).min(dock_y + bar_h - 4.2);
                             match cfg.active_indicator {
                                 IndicatorStyle::Dot => {
                                     let col = if it.is_active { pal.accent } else { pal.muted };
