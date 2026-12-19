@@ -1,11 +1,17 @@
 use crate::config::to_wide;
+use crate::win32;
+use crate::win32::icons::{self, IconBitmap};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use windows::core::{GUID, HRESULT, PCWSTR};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use windows::core::{Interface, GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateExpired,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows_core::PROPVARIANT;
@@ -20,6 +26,17 @@ pub struct AudioDeviceInfo {
     pub name: String,
     pub is_default: bool,
     pub is_input: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppAudioSession {
+    pub key: String,
+    pub pid: u32,
+    pub is_system_sounds: bool,
+    pub name: String,
+    pub volume_percent: i32,
+    pub is_muted: bool,
+    pub icon: Option<Arc<IconBitmap>>,
 }
 
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -243,4 +260,213 @@ unsafe fn read_friendly_name(dev: &IMMDevice) -> String {
     let s = pv.to_string();
     let _ = PropVariantClear(&mut pv);
     s
+}
+
+fn friendly_app_name(exe_path: &str, raw_display: &str) -> String {
+    let clean_raw = raw_display.trim();
+    if !clean_raw.is_empty() && !clean_raw.starts_with('@') {
+        return clean_raw.to_string();
+    }
+    let stem = Path::new(exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Uygulama");
+    let lower = stem.to_lowercase();
+    match lower.as_str() {
+        "spotify" => "Spotify".to_string(),
+        "discord" | "discordptb" | "discordcanary" => "Discord".to_string(),
+        "chrome" => "Google Chrome".to_string(),
+        "msedge" => "Microsoft Edge".to_string(),
+        "firefox" => "Firefox".to_string(),
+        "brave" => "Brave".to_string(),
+        "opera" => "Opera".to_string(),
+        "steam" | "steamwebhelper" => "Steam".to_string(),
+        "vlc" => "VLC".to_string(),
+        "explorer" => "Dosya Gezgini".to_string(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Uygulama".to_string(),
+            }
+        }
+    }
+}
+
+/// Enumerates all active per-application audio sessions on the default playback device (Windows Volume Mixer).
+pub fn get_app_audio_sessions() -> Vec<AppAudioSession> {
+    let _g = AUDIO_LOCK.lock().ok();
+    ensure_com();
+    let mut out: Vec<AppAudioSession> = Vec::new();
+    let mut seen_idx: HashMap<String, usize> = HashMap::new();
+    let own_pid = std::process::id();
+
+    unsafe {
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return out;
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return out;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return out;
+        };
+        let Ok(sess_enum) = mgr.GetSessionEnumerator() else {
+            return out;
+        };
+        let count = sess_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sess_enum.GetSession(i) else { continue };
+            if let Ok(st) = ctrl.GetState() {
+                if st == AudioSessionStateExpired {
+                    continue;
+                }
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+
+            let is_sys = ctrl2.IsSystemSoundsSession() == S_OK;
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if !is_sys && (pid == 0 || pid == own_pid) {
+                continue;
+            }
+
+            let raw_disp = ctrl
+                .GetDisplayName()
+                .ok()
+                .and_then(|p| {
+                    let s = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as *const c_void));
+                    s
+                })
+                .unwrap_or_default();
+
+            let (key, name, icon) = if is_sys {
+                ("system_sounds".to_string(), "Sistem Sesleri".to_string(), None)
+            } else {
+                let exe = win32::get_process_exe_path(pid);
+                let app_name = friendly_app_name(&exe, &raw_disp);
+                let k = if !exe.is_empty() {
+                    Path::new(&exe)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&app_name)
+                        .to_lowercase()
+                } else {
+                    format!("pid:{}", pid)
+                };
+                let ic = if !exe.is_empty() {
+                    icons::get_icon_for_file(&exe)
+                } else {
+                    None
+                };
+                (k, app_name, ic)
+            };
+
+            let scalar = vol.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
+            let percent = (scalar * 100.0).round() as i32;
+            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+
+            if let Some(&existing_i) = seen_idx.get(&key) {
+                // Keep highest volume if an app opened multiple audio streams (e.g. Chromium tabs)
+                if percent > out[existing_i].volume_percent {
+                    out[existing_i].volume_percent = percent;
+                    out[existing_i].is_muted = muted;
+                }
+            } else {
+                seen_idx.insert(key.clone(), out.len());
+                out.push(AppAudioSession {
+                    key,
+                    pid,
+                    is_system_sounds: is_sys,
+                    name,
+                    volume_percent: percent,
+                    is_muted: muted,
+                    icon,
+                });
+            }
+        }
+    }
+
+    // Sort: normal apps alphabetically, System Sounds last
+    out.sort_by(|a, b| {
+        a.is_system_sounds
+            .cmp(&b.is_system_sounds)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+fn session_matches_key(ctrl2: &IAudioSessionControl2, target_key: &str, is_sys_target: bool) -> bool {
+    unsafe {
+        let is_sys = ctrl2.IsSystemSoundsSession() == S_OK;
+        if is_sys_target {
+            return is_sys;
+        }
+        if is_sys {
+            return false;
+        }
+        let pid = ctrl2.GetProcessId().unwrap_or(0);
+        if pid == 0 {
+            return false;
+        }
+        if target_key == format!("pid:{}", pid) {
+            return true;
+        }
+        let exe = win32::get_process_exe_path(pid);
+        if !exe.is_empty() {
+            if let Some(fname) = Path::new(&exe).file_name().and_then(|s| s.to_str()) {
+                return fname.eq_ignore_ascii_case(target_key);
+            }
+        }
+        false
+    }
+}
+
+pub fn set_app_session_volume(session_key: &str, is_system_sounds: bool, percent: i32) {
+    let _g = AUDIO_LOCK.lock().ok();
+    ensure_com();
+    let clamped = (percent.clamp(0, 100) as f32) / 100.0;
+    unsafe {
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+        let Ok(sess_enum) = mgr.GetSessionEnumerator() else { return };
+        let count = sess_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sess_enum.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if session_matches_key(&ctrl2, session_key, is_system_sounds) {
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    let _ = vol.SetMasterVolume(clamped, std::ptr::null());
+                    if percent > 0 {
+                        let _ = vol.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn toggle_app_session_mute(session_key: &str, is_system_sounds: bool) {
+    let _g = AUDIO_LOCK.lock().ok();
+    ensure_com();
+    unsafe {
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+        let Ok(sess_enum) = mgr.GetSessionEnumerator() else { return };
+        let count = sess_enum.GetCount().unwrap_or(0);
+        let mut target_mute: Option<bool> = None;
+        for i in 0..count {
+            let Ok(ctrl) = sess_enum.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if session_matches_key(&ctrl2, session_key, is_system_sounds) {
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    let next = *target_mute.get_or_insert_with(|| !vol.GetMute().map(|b| b.as_bool()).unwrap_or(false));
+                    let _ = vol.SetMute(next, std::ptr::null());
+                }
+            }
+        }
+    }
 }

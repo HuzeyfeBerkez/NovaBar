@@ -108,18 +108,22 @@ pub struct SettingsWindow {
     expanded: bool,
     active_tab: SettingsTab,
 
-    // Smooth 120 FPS animation state
+    // Smooth 120 FPS animation state + velocity tracking for motion blur
     opened_at: Instant,
     closing_at: Option<Instant>,
     tab_switched_at: Instant,
     sidebar_ind_y: f32,
+    sidebar_ind_vel: f32,
     traffic_hover: bool,
     traffic_hover_t: f32,
     scroll_y: f32,
     target_scroll_y: f32,
+    scroll_vel: f32,
     max_scroll_y: f32,
     toggle_anim: HashMap<String, f32>,
+    toggle_vel: HashMap<String, f32>,
     seg_anim: HashMap<String, f32>,
+    seg_vel: HashMap<String, f32>,
     last_anim_tick: Instant,
 
     hit_regions: Vec<HitRegion<SettingsAction>>,
@@ -140,13 +144,17 @@ impl SettingsWindow {
             closing_at: None,
             tab_switched_at: Instant::now(),
             sidebar_ind_y: 0.0,
+            sidebar_ind_vel: 0.0,
             traffic_hover: false,
             traffic_hover_t: 0.0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
+            scroll_vel: 0.0,
             max_scroll_y: 0.0,
             toggle_anim: HashMap::new(),
+            toggle_vel: HashMap::new(),
             seg_anim: HashMap::new(),
+            seg_vel: HashMap::new(),
             last_anim_tick: Instant::now(),
             hit_regions: Vec::new(),
             hover_idx: None,
@@ -207,14 +215,18 @@ impl SettingsWindow {
                 self.closing_at = None;
                 self.tab_switched_at = Instant::now();
                 self.sidebar_ind_y = self.active_tab.index() as f32 * 44.0;
+                self.sidebar_ind_vel = 0.0;
                 self.scroll_y = 0.0;
                 self.target_scroll_y = 0.0;
+                self.scroll_vel = 0.0;
                 self.hover_idx = None;
                 self.traffic_hover = false;
                 self.traffic_hover_t = 0.0;
                 self.dragging_slider = None;
                 self.toggle_anim.clear();
+                self.toggle_vel.clear();
                 self.seg_anim.clear();
+                self.seg_vel.clear();
                 self.last_anim_tick = Instant::now();
                 self.render(gfx, cfg);
             } else {
@@ -252,8 +264,8 @@ impl SettingsWindow {
             return false;
         }
         if self.closing_at.is_some()
-            || self.opened_at.elapsed().as_millis() < 230
-            || self.tab_switched_at.elapsed().as_millis() < 220
+            || self.opened_at.elapsed().as_millis() < 290
+            || self.tab_switched_at.elapsed().as_millis() < 280
         {
             return true;
         }
@@ -288,7 +300,7 @@ impl SettingsWindow {
             return;
         }
         if let Some(closed) = self.closing_at {
-            if closed.elapsed().as_millis() >= 155 {
+            if closed.elapsed().as_millis() >= 200 {
                 self.close_immediately();
                 return;
             }
@@ -297,14 +309,18 @@ impl SettingsWindow {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.04);
         self.last_anim_tick = now;
-        let k_fast = 1.0 - (-24.0 * dt).exp();
-        let k_med = 1.0 - (-18.0 * dt).exp();
+        let k_fast = 1.0 - (-17.0 * dt).exp();
+        let k_med = 1.0 - (-14.5 * dt).exp();
 
-        // Smooth sidebar indicator glide
+        // Smooth sidebar indicator glide + instantaneous velocity for directional smear
         let target_ind_y = self.active_tab.index() as f32 * 44.0;
+        let prev_ind_y = self.sidebar_ind_y;
         self.sidebar_ind_y += (target_ind_y - self.sidebar_ind_y) * k_fast;
         if (self.sidebar_ind_y - target_ind_y).abs() < 0.2 {
             self.sidebar_ind_y = target_ind_y;
+            self.sidebar_ind_vel = 0.0;
+        } else {
+            self.sidebar_ind_vel = (self.sidebar_ind_y - prev_ind_y) / dt;
         }
 
         // Smooth macOS traffic-light hover glyph fade
@@ -314,27 +330,39 @@ impl SettingsWindow {
             self.traffic_hover_t = tgt_th;
         }
 
-        // Smooth kinetic scrolling
+        // Smooth kinetic scrolling + vertical scroll velocity for viewport GPU motion blur
+        let prev_scroll = self.scroll_y;
         self.scroll_y += (self.target_scroll_y - self.scroll_y) * k_med;
         if (self.scroll_y - self.target_scroll_y).abs() < 0.25 {
             self.scroll_y = self.target_scroll_y;
+            self.scroll_vel = 0.0;
+        } else {
+            self.scroll_vel = (self.scroll_y - prev_scroll) / dt;
         }
 
-        // Smooth toggle switch slides
+        // Smooth toggle switch slides + horizontal velocity
         for (key, val) in self.toggle_anim.iter_mut() {
             let tgt = if read_toggle_bool(cfg, key) { 1.0 } else { 0.0 };
-            *val += (tgt - *val) * k_fast;
+            let prev = *val;
+            *val += (tgt - prev) * k_fast;
             if (*val - tgt).abs() < 0.006 {
                 *val = tgt;
+                self.toggle_vel.remove(key);
+            } else {
+                self.toggle_vel.insert(key.clone(), (*val - prev) / dt);
             }
         }
 
-        // Smooth segmented control pill slides
+        // Smooth segmented control pill slides + horizontal velocity
         for (key, val) in self.seg_anim.iter_mut() {
             let tgt = read_seg_index(cfg, key);
-            *val += (tgt - *val) * k_fast;
+            let prev = *val;
+            *val += (tgt - prev) * k_fast;
             if (*val - tgt).abs() < 0.006 {
                 *val = tgt;
+                self.seg_vel.remove(key);
+            } else {
+                self.seg_vel.insert(key.clone(), (*val - prev) / dt);
             }
         }
 
@@ -583,27 +611,70 @@ impl SettingsWindow {
         let w = surf.dip_width();
         let h = surf.dip_height();
 
-        // Smooth Window Open / Close Animation
-        let (win_op, win_y_off) = if let Some(closed) = self.closing_at {
-            let t = (closed.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0);
+        // Smooth Window Open / Close Animation + Velocity-Driven GPU Directional Motion Blur
+        let (win_op, win_y_off, win_blur_raw) = if let Some(closed) = self.closing_at {
+            let t = (closed.elapsed().as_secs_f32() / 0.195).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
-            (1.0 - e, e * 10.0)
+            let vel = if t < 0.85 { 4.0 * (1.0 - t).powi(3) } else { 0.0 };
+            (1.0 - e, e * 14.0, (vel * 1.15).min(3.9))
         } else {
-            let t = (self.opened_at.elapsed().as_secs_f32() / 0.21).clamp(0.0, 1.0);
+            let t = (self.opened_at.elapsed().as_secs_f32() / 0.265).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
-            (e, (1.0 - e) * 10.0)
+            let vel = if t < 0.78 { 4.0 * (1.0 - t).powi(3) } else { 0.0 };
+            (e, (1.0 - e) * 18.0, (vel * 1.25).min(4.3))
         };
+        let win_blur = if cfg.enable_motion_blur { win_blur_raw } else { 0.0 };
 
-        // Smooth Tab Content Transition Animation
-        let tab_t = ease_out_quart((self.tab_switched_at.elapsed().as_secs_f32() / 0.19).clamp(0.0, 1.0));
+        // Smooth Tab Content Transition + Viewport-Isolated GPU Motion Blur
+        let tab_raw_t = (self.tab_switched_at.elapsed().as_secs_f32() / 0.255).clamp(0.0, 1.0);
+        let tab_t = ease_out_quart(tab_raw_t);
         let tab_op = (tab_t * win_op).clamp(0.0, 1.0);
-        let tab_y_off = (1.0 - tab_t) * 9.0;
-
-        self.hit_regions.clear();
-        surf.begin_draw();
+        let tab_y_off = (1.0 - tab_t) * 18.0;
+        let tab_blur = if cfg.enable_motion_blur && tab_raw_t < 0.78 {
+            (4.0 * (1.0 - tab_raw_t).powi(3) * 0.95).min(3.4)
+        } else {
+            0.0
+        };
+        let scroll_blur = if cfg.enable_motion_blur {
+            (self.scroll_vel.abs() * 0.0042).min(2.6)
+        } else {
+            0.0
+        };
+        let content_blur = tab_blur.max(scroll_blur);
 
         let pad = 8.0;
         let outer = RectF::new(pad, pad + win_y_off, w - pad * 2.0, h - pad * 2.0);
+        let side_w = 192.0;
+        let side = RectF::new(outer.x, outer.y, side_w, outer.h);
+        let cx = side.x + side_w + 26.0;
+        let cw_full = outer.x + outer.w - cx - 24.0;
+        let view = RectF::new(cx, outer.y + 74.0, cw_full, outer.h - 90.0);
+        let cw = view.w - 10.0;
+
+        self.hit_regions.clear();
+
+        // When window chrome is settled and right viewport is switching tabs or fast-scrolling,
+        // use 2-pass Subregion GPU DirectionalBlur so sidebar & traffic lights remain 100% razor-sharp!
+        let use_subregion_blur = win_blur <= 0.14 && content_blur > 0.14 && surf.begin_subregion_blur();
+        let mut total_h_cached = 0.0f32;
+        if use_subregion_blur {
+            let mut y = view.y - self.scroll_y + tab_y_off;
+            let start_y = y;
+            match self.active_tab {
+                SettingsTab::General => self.render_general(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+                SettingsTab::Appearance => self.render_appearance(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+                SettingsTab::ControlCenter => self.render_control_center_tab(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+                SettingsTab::System => self.render_system(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+            }
+            total_h_cached = y - start_y + 14.0;
+            self.max_scroll_y = (total_h_cached - view.h).max(0.0);
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+            surf.finish_subregion_to_backbuffer();
+        } else {
+            surf.begin_draw_blurred(win_blur, 90.0);
+        }
+
         for i in (1..=3).rev() {
             let ex = i as f32 * 2.5;
             fill_rounded_rect(
@@ -629,8 +700,6 @@ impl SettingsWindow {
         );
 
         // Left Sidebar — Deeper Matte Obsidian Gradient
-        let side_w = 192.0;
-        let side = RectF::new(outer.x, outer.y, side_w, outer.h);
         fill_linear_gradient_rounded(
             &dc,
             side,
@@ -688,7 +757,7 @@ impl SettingsWindow {
         draw_text(
             &dc,
             gfx,
-            "v2.3",
+            "v2.4",
             ver_r,
             mp.subtext.scale_alpha(win_op),
             &mp.font,
@@ -752,8 +821,22 @@ impl SettingsWindow {
             }
         }
 
-        // Smoothly Gliding Active Sidebar Highlight Pill
+        // Smoothly Gliding Active Sidebar Highlight Pill + Vertical Motion Blur Trail
         let active_pill = RectF::new(side.x + 12.0, side.y + 68.0 + self.sidebar_ind_y, side_w - 24.0, 38.0);
+        if cfg.enable_motion_blur && self.sidebar_ind_vel.abs() > 25.0 {
+            let trail = (-self.sidebar_ind_vel * 0.014).clamp(-12.0, 12.0);
+            let s = (trail.abs() / 7.0).clamp(0.2, 1.0);
+            for &(frac, am) in &[(1.0f32, 0.16f32), (0.52f32, 0.30f32)] {
+                let tr = RectF::new(active_pill.x, active_pill.y + trail * frac, active_pill.w, active_pill.h);
+                fill_rounded_rect(&dc, tr, 10.0, Rgba::from_u8(38, 42, 50, (255.0 * am * s * win_op) as u8));
+                fill_rounded_rect(
+                    &dc,
+                    RectF::new(tr.x + 3.0, tr.y + 10.0, 3.0, tr.h - 20.0),
+                    1.5,
+                    mp.platinum.scale_alpha(am * s * win_op),
+                );
+            }
+        }
         fill_linear_gradient_rounded(
             &dc,
             active_pill,
@@ -824,8 +907,6 @@ impl SettingsWindow {
         );
 
         // Right Content Area Header (with smooth tab fade)
-        let cx = side.x + side_w + 26.0;
-        let cw_full = outer.x + outer.w - cx - 24.0;
         let (title, subtitle) = match self.active_tab {
             SettingsTab::General => ("Genel", "Dock konumu, otomatik gizleme ve temel davranışlar"),
             SettingsTab::Appearance => ("Görünüm", "Dock teması, cam efekti ve saat biçimi"),
@@ -835,30 +916,33 @@ impl SettingsWindow {
         draw_text(&dc, gfx, title, RectF::new(cx, outer.y + 18.0, cw_full - 80.0, 26.0), mp.text.scale_alpha(tab_op), &mp.font, 18.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
         draw_text(&dc, gfx, subtitle, RectF::new(cx, outer.y + 44.0, cw_full - 24.0, 18.0), mp.subtext.scale_alpha(tab_op), &mp.font, 11.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
 
-        let view = RectF::new(cx, outer.y + 74.0, cw_full, outer.h - 90.0);
-        unsafe {
-            dc.PushAxisAlignedClip(&view.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        }
+        let total_h = if use_subregion_blur {
+            surf.composite_subregion_blur(view, content_blur, 90.0);
+            total_h_cached
+        } else {
+            unsafe {
+                dc.PushAxisAlignedClip(&view.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            let mut y = view.y - self.scroll_y + tab_y_off;
+            let start_y = y;
 
-        let cw = view.w - 10.0;
-        let mut y = view.y - self.scroll_y + tab_y_off;
-        let start_y = y;
+            match self.active_tab {
+                SettingsTab::General => self.render_general(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+                SettingsTab::Appearance => self.render_appearance(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+                SettingsTab::ControlCenter => self.render_control_center_tab(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+                SettingsTab::System => self.render_system(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
+            }
 
-        match self.active_tab {
-            SettingsTab::General => self.render_general(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
-            SettingsTab::Appearance => self.render_appearance(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
-            SettingsTab::ControlCenter => self.render_control_center_tab(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
-            SettingsTab::System => self.render_system(&dc, gfx, &mp, cfg, view.x, &mut y, cw, tab_op),
-        }
+            let th = y - start_y + 14.0;
+            self.max_scroll_y = (th - view.h).max(0.0);
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
-        let total_h = y - start_y + 14.0;
-        self.max_scroll_y = (total_h - view.h).max(0.0);
-        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-        unsafe {
-            dc.PopAxisAlignedClip();
-        }
+            unsafe {
+                dc.PopAxisAlignedClip();
+            }
+            th
+        };
 
         if self.max_scroll_y > 0.5 {
             draw_thin_scrollbar(
@@ -917,12 +1001,14 @@ impl SettingsWindow {
         *y += 18.0;
 
         self.draw_section_label(dc, gfx, mp, x, y, w, "OTOMATİK GİZLEME VE EKSTRALAR", op);
-        let auto_rows_h = if cfg.auto_hide { 50.0 + 62.0 + 50.0 + 50.0 } else { 50.0 + 50.0 + 50.0 };
+        let auto_rows_h = if cfg.auto_hide { 50.0 + 62.0 + 50.0 * 4.0 } else { 50.0 * 5.0 };
         draw_matte_group_card(dc, RectF::new(x, *y, w, auto_rows_h), mp, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Otomatik Gizle (Alt Çizgi)", "Fare yalnızca ortadaki alt çizgiye gelince açılır", "AutoHide", true, op);
         if cfg.auto_hide {
             self.draw_group_slider(dc, gfx, mp, x, y, w, "Alt Çizgi Genişliği", &format!("{:.0} px", cfg.home_indicator_width), "HomeIndicatorWidth", cfg.home_indicator_width, 80.0, 240.0, true, op);
         }
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Canlı Pencere Önizleme", "Açık uygulama simgesi üzerinde canlı önizleme kartı", "EnableWindowPreviews", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hızlı Arama (Win+Alt+Space)", "Spotlight arama çubuğu (tam ekran oyunlarda otomatik kapanır)", "EnableSpotlight", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Süpürge Pencere Animasyonu", "Küçültme ve büyütmede yumuşak süpürge efekti", "EnableWindowGenieAnimation", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Sağ Medya Paneli", "Çalan müziği dock sağında ayrı cam panelde gösterir", "ShowFloatingMediaPanel", false, op);
     }
@@ -954,10 +1040,10 @@ impl SettingsWindow {
             ),
             (
                 "Soft Dark",
-                "Yumuşak koyu mat grafit görünüm",
+                "Siyah-kömür mat gradyan (Ayarlar teması)",
                 false,
-                Rgba::from_u8(22, 24, 30, (255.0 * op) as u8),
-                Rgba::from_u8(138, 180, 248, (255.0 * op) as u8),
+                Rgba::from_u8(19, 21, 26, (255.0 * op) as u8),
+                Rgba::from_u8(226, 231, 239, (255.0 * op) as u8),
             ),
         ];
 
@@ -1053,8 +1139,8 @@ impl SettingsWindow {
         self.draw_group_slider(dc, gfx, mp, x, y, w, "Köşe Yuvarlaklığı", &format!("{:.0} px", cfg.corner_radius), "CornerRadius", cfg.corner_radius, 0.0, 24.0, false, op);
         *y += 18.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "SİMGE VE SAAT", op);
-        draw_matte_group_card(dc, RectF::new(x, *y, w, 52.0 + 50.0 + 50.0 + 50.0), mp, op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, "SİMGE, HAREKET VE SAAT", op);
+        draw_matte_group_card(dc, RectF::new(x, *y, w, 52.0 + 50.0 * 4.0), mp, op);
         self.draw_group_segmented(
             dc, gfx, mp, cfg, x, y, w, "Aktif Uygulama Göstergesi", "ind",
             &[
@@ -1065,6 +1151,7 @@ impl SettingsWindow {
             true, op,
         );
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hover Büyüme Efekti", "Fare simge üzerine gelince akıcı olarak büyür", "HoverScaleAnimation", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hareket Bulanıklığı (Motion Blur)", "Hızlı animasyon ve geçişlerde sinematik yönlü bulanıklık", "EnableMotionBlur", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Saatte Tarihi Göster", "Saat altında tarih satırı görünür", "ShowDate", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Saniyeyi Göster", "Saat üzerinde canlı saniye gösterimi", "ShowSeconds", false, op);
     }
@@ -1105,10 +1192,16 @@ impl SettingsWindow {
         for (i, (wid, title, sub)) in widget_list.iter().enumerate() {
             let key = format!("w:{}", wid);
             let anim = self.toggle_val(&key, cfg);
+            let vel = if cfg.enable_motion_blur {
+                self.toggle_vel.get(&key).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
             self.draw_group_action_toggle(
                 dc, gfx, mp, x, y, w, title, sub,
                 SettingsAction::ToggleWidgetById((*wid).to_string()),
                 anim,
+                vel,
                 i + 1 < widget_list.len(),
                 op,
             );
@@ -1133,6 +1226,7 @@ impl SettingsWindow {
         for (i, hk) in cfg.hotkeys.iter().enumerate() {
             let row = RectF::new(x, *y, w, 46.0);
             let label = match hk.action.as_str() {
+                "Spotlight" => "Hızlı Arama (Spotlight)",
                 "ToggleBar" => "NovaBar Göster / Gizle",
                 "OpenSettings" => "NovaBar Ayarlarını Aç",
                 "RestoreWindowsTaskbar" => "NovaBar'dan Çık (Windows Çubuğuna Dön)",
@@ -1212,7 +1306,12 @@ impl SettingsWindow {
         op: f32,
     ) {
         let anim = self.toggle_val(id, cfg);
-        self.draw_group_action_toggle(dc, gfx, mp, x, y, w, title, sub, SettingsAction::Toggle(id.to_string()), anim, divider, op);
+        let vel = if cfg.enable_motion_blur {
+            self.toggle_vel.get(id).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        self.draw_group_action_toggle(dc, gfx, mp, x, y, w, title, sub, SettingsAction::Toggle(id.to_string()), anim, vel, divider, op);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1228,6 +1327,7 @@ impl SettingsWindow {
         sub: &str,
         action: SettingsAction,
         anim_t: f32,
+        vel: f32,
         divider: bool,
         op: f32,
     ) {
@@ -1238,7 +1338,7 @@ impl SettingsWindow {
         }
         draw_text(dc, gfx, title, RectF::new(row.x + 16.0, row.y + 7.0, row.w - 82.0, 18.0), mp.text.scale_alpha(op), &mp.font, 12.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
         draw_text(dc, gfx, sub, RectF::new(row.x + 16.0, row.y + 26.0, row.w - 82.0, 16.0), mp.subtext.scale_alpha(op), &mp.font, 10.4, Weight::Normal, HAlign::Left, VAlign::Center, false);
-        draw_animated_matte_toggle(dc, row.x + row.w - 56.0, row.y + 14.0, anim_t, mp, hov, op);
+        draw_animated_matte_toggle(dc, row.x + row.w - 56.0, row.y + 14.0, anim_t, vel, mp, hov, op);
         if divider {
             fill_rounded_rect(dc, RectF::new(row.x + 16.0, row.y + row.h - 1.0, row.w - 32.0, 1.0), 0.0, mp.divider.scale_alpha(op));
         }
@@ -1304,9 +1404,27 @@ impl SettingsWindow {
         let n = options.len().max(1) as f32;
         let btn_w = (track.w - 6.0) / n;
 
-        // Smoothly sliding active matte pill across the segmented control!
+        // Smoothly sliding active matte pill across the segmented control + horizontal motion blur trail!
         let slide_idx = self.seg_val(seg_key, cfg).clamp(0.0, (n - 1.0).max(0.0));
+        let seg_v = if cfg.enable_motion_blur {
+            self.seg_vel.get(seg_key).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let pill = RectF::new(track.x + 3.0 + slide_idx * btn_w, track.y + 3.0, btn_w, track.h - 6.0);
+        if seg_v.abs() > 0.55 {
+            let trail = (-seg_v * btn_w * 0.016).clamp(-14.0, 14.0);
+            let s = (trail.abs() / 7.0).clamp(0.2, 1.0);
+            for &(frac, am) in &[(1.0f32, 0.16f32), (0.52f32, 0.30f32)] {
+                let gr = RectF::new(
+                    (pill.x + trail * frac).clamp(track.x + 3.0, track.x + track.w - 3.0 - pill.w),
+                    pill.y,
+                    pill.w,
+                    pill.h,
+                );
+                fill_rounded_rect(dc, gr, 7.0, mp.control_active.scale_alpha(op * am * s));
+            }
+        }
         fill_rounded_rect(dc, pill, 7.0, mp.control_active.scale_alpha(op));
         stroke_rounded_rect(dc, pill.inset(0.5), 6.5, mp.control_active_border.scale_alpha(op), 0.9);
 
@@ -1355,6 +1473,7 @@ fn draw_animated_matte_toggle(
     x: f32,
     y: f32,
     t: f32,
+    vel: f32,
     mp: &MattePalette,
     hovered: bool,
     op: f32,
@@ -1380,7 +1499,24 @@ fn draw_animated_matte_toggle(
         lerp(mp.knob_muted.b, mp.knob_dark.b, t),
         op,
     );
-    fill_circle(dc, kx, r.y + 11.0, 7.6, knob);
+    // Kinetic velocity stretch + subtle motion-blur echo as the toggle knob glides across the track!
+    let speed = vel.abs();
+    if speed > 0.65 {
+        let stretch = (speed * 0.42).clamp(0.0, 4.6);
+        let dir = if vel > 0.0 { -1.0 } else { 1.0 };
+        let ghost_x = (kx + dir * (stretch * 0.95)).clamp(r.x + 10.0, r.x + r.w - 10.0);
+        fill_circle(dc, ghost_x, r.y + 11.0, 7.2, knob.scale_alpha(0.24));
+        let kw = 15.2 + stretch;
+        let krect = RectF::new(
+            (kx - kw * 0.5).clamp(r.x + 3.0, r.x + r.w - 3.0 - kw),
+            r.y + 3.4,
+            kw,
+            15.2,
+        );
+        fill_rounded_rect(dc, krect, 7.6, knob);
+    } else {
+        fill_circle(dc, kx, r.y + 11.0, 7.6, knob);
+    }
 }
 
 fn draw_matte_slider(
@@ -1415,9 +1551,12 @@ fn read_toggle_bool(cfg: &TaskbarConfig, id: &str) -> bool {
         "HideOnFullscreen" => cfg.hide_on_fullscreen,
         "AutoHide" => cfg.auto_hide,
         "EnableWindowGenieAnimation" => cfg.enable_window_genie_animation,
+        "EnableWindowPreviews" => cfg.enable_window_previews,
+        "EnableSpotlight" => cfg.enable_spotlight,
         "ShowFloatingMediaPanel" => cfg.show_floating_media_panel,
         "EnableLiquidGlass" => cfg.enable_liquid_glass,
         "HoverScaleAnimation" => cfg.hover_scale_animation,
+        "EnableMotionBlur" => cfg.enable_motion_blur,
         "ShowDate" => cfg.show_date,
         "ShowSeconds" => cfg.show_seconds,
         "CcShowConnectivity" => cfg.cc_show_connectivity,
@@ -1451,9 +1590,12 @@ fn apply_toggle(cfg: &mut TaskbarConfig, id: &str) {
         "HideOnFullscreen" => cfg.hide_on_fullscreen = !cfg.hide_on_fullscreen,
         "AutoHide" => cfg.auto_hide = !cfg.auto_hide,
         "EnableWindowGenieAnimation" => cfg.enable_window_genie_animation = !cfg.enable_window_genie_animation,
+        "EnableWindowPreviews" => cfg.enable_window_previews = !cfg.enable_window_previews,
+        "EnableSpotlight" => cfg.enable_spotlight = !cfg.enable_spotlight,
         "ShowFloatingMediaPanel" => cfg.show_floating_media_panel = !cfg.show_floating_media_panel,
         "EnableLiquidGlass" => cfg.enable_liquid_glass = !cfg.enable_liquid_glass,
         "HoverScaleAnimation" => cfg.hover_scale_animation = !cfg.hover_scale_animation,
+        "EnableMotionBlur" => cfg.enable_motion_blur = !cfg.enable_motion_blur,
         "ShowDate" => cfg.show_date = !cfg.show_date,
         "ShowSeconds" => cfg.show_seconds = !cfg.show_seconds,
         "CcShowConnectivity" => cfg.cc_show_connectivity = !cfg.cc_show_connectivity,

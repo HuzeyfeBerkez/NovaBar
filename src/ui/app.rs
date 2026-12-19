@@ -10,10 +10,12 @@ use crate::services::window_tracker::{
 use crate::ui::context_menu::{ContextMenuAction, ContextMenuItem, GlassContextMenu};
 use crate::ui::dock::{DockAction, DockStatusSnapshot, DockWindow, DragVisual};
 use crate::ui::flyouts::{FlyoutAction, FlyoutData, FlyoutHost, FlyoutKind};
+use crate::ui::preview::{PreviewAction, WindowPreviewHost};
 use crate::ui::settings::SettingsWindow;
+use crate::ui::spotlight::{copy_text_to_clipboard, SpotlightAction, SpotlightHost};
 use crate::ui::{hiword_i16, loword_i16};
 use crate::win32;
-use crate::win32::audio::{self, AudioDeviceInfo};
+use crate::win32::audio::{self, AppAudioSession, AudioDeviceInfo};
 use crate::win32::brightness;
 use crate::win32::media::MediaController;
 use crate::win32::radios::{self, BatteryInfo, CpuSampler, NetworkInfo, RadioSnapshot, SystemMetrics};
@@ -32,15 +34,17 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
     HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
-    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
 
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
@@ -48,12 +52,14 @@ const HSHELL_FLASH: u32 = 0x8006;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const TIMER_ANIM: usize = 1; // 8ms (~120 FPS) ONLY while animations are actively running!
-const TIMER_FAST: usize = 2; // 120ms TrayGuard + Fullscreen + Auto-Hide + dirty windows
+const TIMER_FAST: usize = 2; // 120ms TrayGuard + Fullscreen + Auto-Hide + dirty windows + hover preview
 const TIMER_SLOW: usize = 3; // 1000ms Clock + Flyout live refresh
+const TIMER_EQ: usize = 4;   // 36ms (~28 FPS) lightweight Apple Music equalizer ONLY while playing & visible!
 
 const HK_TOGGLE_BAR: i32 = 101;
 const HK_OPEN_SETTINGS: i32 = 102;
 const HK_EXIT_RESTORE: i32 = 103;
+const HK_SPOTLIGHT: i32 = 104;
 
 static PIN_FOLDER_DIRTY: AtomicBool = AtomicBool::new(false);
 static WORKER_STOP: AtomicBool = AtomicBool::new(false);
@@ -134,14 +140,19 @@ pub struct AppController {
     metrics: SystemMetrics,
     output_devices: Vec<AudioDeviceInfo>,
     input_devices: Vec<AudioDeviceInfo>,
+    app_sessions: Vec<AppAudioSession>,
     tray_apps: Vec<BackgroundTrayApp>,
     slow_tick_count: u64,
     fast_tick_count: u64,
     anim_timer_active: bool,
+    eq_timer_active: bool,
+    last_eq_tick: std::time::Instant,
     high_res_timer_on: bool,
 
     context_menu: GlassContextMenu,
     flyout: FlyoutHost,
+    preview: WindowPreviewHost,
+    spotlight: SpotlightHost,
     settings: SettingsWindow,
     drag: Option<DockDragState>,
 }
@@ -163,6 +174,8 @@ impl AppController {
         DockWindow::register(dock_wnd_proc);
         let context_menu = GlassContextMenu::new(ctx_backdrop_proc, ctx_menu_proc);
         let flyout = FlyoutHost::new(flyout_wnd_proc);
+        let preview = WindowPreviewHost::new(preview_wnd_proc);
+        let spotlight = SpotlightHost::new(spotlight_wnd_proc);
         let settings = SettingsWindow::new(settings_wnd_proc);
 
         let shell_msg_w = to_wide("SHELLHOOK");
@@ -218,13 +231,18 @@ impl AppController {
             metrics: SystemMetrics::default(),
             output_devices: Vec::new(),
             input_devices: Vec::new(),
+            app_sessions: Vec::new(),
             tray_apps: Vec::new(),
             slow_tick_count: 0,
             fast_tick_count: 0,
             anim_timer_active: false,
+            eq_timer_active: false,
+            last_eq_tick: std::time::Instant::now(),
             high_res_timer_on: false,
             context_menu,
             flyout,
+            preview,
+            spotlight,
             settings,
             drag: None,
         };
@@ -281,12 +299,14 @@ impl AppController {
 
     fn rebuild_docks(&mut self) {
         self.set_anim_timer(false);
+        self.set_eq_timer(false);
         if !self.primary_hwnd.is_invalid() {
             unsafe {
                 let _ = DeregisterShellHookWindow(self.primary_hwnd);
                 let _ = UnregisterHotKey(self.primary_hwnd, HK_TOGGLE_BAR);
                 let _ = UnregisterHotKey(self.primary_hwnd, HK_OPEN_SETTINGS);
                 let _ = UnregisterHotKey(self.primary_hwnd, HK_EXIT_RESTORE);
+                let _ = UnregisterHotKey(self.primary_hwnd, HK_SPOTLIGHT);
                 let _ = KillTimer(self.primary_hwnd, TIMER_FAST);
                 let _ = KillTimer(self.primary_hwnd, TIMER_SLOW);
             }
@@ -342,6 +362,23 @@ impl AppController {
                     HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
                     'T' as u32,
                 );
+                if self.cfg.enable_spotlight {
+                    let ok = RegisterHotKey(
+                        self.primary_hwnd,
+                        HK_SPOTLIGHT,
+                        HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                        0x20, // Win+Alt+Space (zero conflict with Ctrl+Alt+Space, Alt+Space, Win+Space, Alt+Shift!)
+                    )
+                    .is_ok();
+                    if !ok {
+                        let _ = RegisterHotKey(
+                            self.primary_hwnd,
+                            HK_SPOTLIGHT,
+                            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                            'K' as u32,
+                        );
+                    }
+                }
                 let _ = SetTimer(self.primary_hwnd, TIMER_FAST, 120, None);
                 let _ = SetTimer(self.primary_hwnd, TIMER_SLOW, 1000, None);
             }
@@ -389,6 +426,8 @@ impl AppController {
         if any_newly_hidden {
             self.flyout.destroy_immediately();
             self.context_menu.destroy_immediately();
+            self.preview.destroy_immediately();
+            self.spotlight.destroy_immediately();
         }
 
         // Automatically pause background status polling if all docks are hidden behind fullscreen
@@ -451,6 +490,7 @@ impl AppController {
             metrics: self.metrics.clone(),
             output_devices: self.output_devices.clone(),
             input_devices: self.input_devices.clone(),
+            app_sessions: self.app_sessions.clone(),
             tray_apps: self.tray_apps.clone(),
         }
     }
@@ -458,6 +498,7 @@ impl AppController {
     fn has_any_flyout_open(&self) -> bool {
         self.flyout.is_open()
             || self.context_menu.is_visible_or_animating()
+            || self.preview.is_visible_or_animating()
             || self.drag.is_some()
     }
 
@@ -509,13 +550,70 @@ impl AppController {
         }
     }
 
+    fn set_eq_timer(&mut self, enable: bool) {
+        if enable == self.eq_timer_active {
+            return;
+        }
+        if enable {
+            if !self.primary_hwnd.is_invalid() {
+                unsafe {
+                    let _ = SetTimer(self.primary_hwnd, TIMER_EQ, 36, None);
+                }
+                self.last_eq_tick = std::time::Instant::now();
+                self.eq_timer_active = true;
+            }
+        } else {
+            if !self.primary_hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(self.primary_hwnd, TIMER_EQ);
+                }
+            }
+            self.eq_timer_active = false;
+        }
+    }
+
     fn ensure_anim_timer(&mut self) {
         let needed = self.genie.is_animating()
             || self.context_menu.needs_animation()
             || self.flyout.needs_animation()
+            || self.preview.needs_animation()
+            || self.spotlight.needs_animation()
             || self.settings.needs_animation(&self.cfg)
             || self.docks.iter().any(|d| d.needs_animation(&self.items));
         self.set_anim_timer(needed);
+
+        let eq_needed = !self.all_hidden_idle
+            && self.cfg.show_floating_media_panel
+            && self.docks.iter().any(|d| !d.hidden_by_rule && d.reveal_progress > 0.05)
+            && (self.media_ctrl.snapshot().is_playing
+                || self.docks.iter().any(|d| d.eq_level > 0.01));
+        self.set_eq_timer(eq_needed);
+    }
+
+    fn sync_spotlight_hotkey(&self) {
+        if self.primary_hwnd.is_invalid() {
+            return;
+        }
+        unsafe {
+            let _ = UnregisterHotKey(self.primary_hwnd, HK_SPOTLIGHT);
+            if self.cfg.enable_spotlight {
+                let ok = RegisterHotKey(
+                    self.primary_hwnd,
+                    HK_SPOTLIGHT,
+                    HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                    0x20,
+                )
+                .is_ok();
+                if !ok {
+                    let _ = RegisterHotKey(
+                        self.primary_hwnd,
+                        HK_SPOTLIGHT,
+                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                        'K' as u32,
+                    );
+                }
+            }
+        }
     }
 
     fn save_config_and_apply(&mut self, rebuild_monitors: bool) {
@@ -528,6 +626,14 @@ impl AppController {
         let _ = config::save_config(&self.cfg);
         if rebuild_monitors {
             self.rebuild_docks();
+        } else {
+            self.sync_spotlight_hotkey();
+        }
+        if !self.cfg.enable_window_previews {
+            self.preview.destroy_immediately();
+        }
+        if !self.cfg.enable_spotlight {
+            self.spotlight.destroy_immediately();
         }
         self.items = self.window_tracker.build_combined_items(&self.cfg);
         self.fullscreen.evaluate(&self.cfg);
@@ -552,6 +658,8 @@ impl AppController {
             return;
         }
         self.context_menu.destroy_immediately();
+        self.preview.destroy_immediately();
+        self.spotlight.destroy_immediately();
 
         match kind {
             FlyoutKind::ControlCenter => {
@@ -571,6 +679,7 @@ impl AppController {
                 self.volume_glyph = volume_glyph_for(v, m);
                 self.output_devices = audio::get_audio_devices(false);
                 self.input_devices = audio::get_audio_devices(true);
+                self.app_sessions = audio::get_app_audio_sessions();
             }
             FlyoutKind::Network => {
                 self.network = radios::query_network_info();
@@ -647,6 +756,12 @@ impl AppController {
             let data = self.flyout_data();
             self.flyout.tick_and_render(&self.gfx, &self.cfg, &data);
         }
+        if self.preview.is_visible_or_animating() {
+            self.preview.tick_and_render(&self.gfx, &self.cfg);
+        }
+        if self.spotlight.is_visible_or_animating() {
+            self.spotlight.tick_and_render(&self.gfx, &self.cfg);
+        }
         if !self.settings.hwnd.is_invalid() && self.settings.needs_animation(&self.cfg) {
             self.settings.tick_and_render(&self.gfx, &self.cfg);
         }
@@ -665,6 +780,96 @@ impl AppController {
             self.render_all_docks();
         }
         self.ensure_anim_timer();
+    }
+
+    fn on_timer_eq(&mut self) {
+        if self.all_hidden_idle || !self.cfg.show_floating_media_panel {
+            self.set_eq_timer(false);
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_eq_tick).as_secs_f32().clamp(0.005, 0.08);
+        self.last_eq_tick = now;
+        let playing = self.media_ctrl.snapshot().is_playing;
+        let mut any_moved = false;
+        for d in &mut self.docks {
+            if d.step_media_equalizer(playing, dt) {
+                any_moved = true;
+            }
+        }
+        if any_moved {
+            self.render_all_docks();
+        } else {
+            self.set_eq_timer(false);
+        }
+    }
+
+    fn update_hover_preview(&mut self) {
+        if !self.cfg.enable_window_previews
+            || self.all_hidden_idle
+            || self.flyout.is_open()
+            || self.context_menu.is_visible_or_animating()
+            || self.spotlight.is_visible_or_animating()
+            || self.drag.is_some()
+        {
+            self.preview.clear_pending();
+            if self.preview.is_open() {
+                self.preview.begin_close();
+            }
+            return;
+        }
+
+        // Check if any dock is currently hovering a running TaskItem
+        let mut hovered_running: Option<(String, usize, (i32, i32))> = None;
+        for d in &self.docks {
+            if let Some(DockAction::TaskItem(idx)) = d.hover_action {
+                if let Some(it) = self.items.get(idx) {
+                    if it.is_running && !it.windows.is_empty() {
+                        if let Some(hit) = d.hit_regions.iter().find(|h| h.action == DockAction::TaskItem(idx)) {
+                            let anchor = d.dip_rect_to_anchor_px(hit.rect, &self.cfg);
+                            hovered_running = Some((it.key.clone(), idx, anchor));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((key, idx, anchor)) = hovered_running {
+            self.preview.leave_since = None;
+            if self.preview.is_open() {
+                if self.preview.item_key.as_deref() != Some(key.as_str()) {
+                    // Instant switch when gliding between running dock icons!
+                    if let Some(it) = self.items.get(idx) {
+                        self.preview.open(&self.gfx, &self.cfg, key, &it.windows, anchor.0, anchor.1);
+                    }
+                }
+            } else {
+                self.preview.set_pending(key.clone(), anchor);
+                if let Some(since) = self.preview.pending_since {
+                    if since.elapsed().as_millis() >= 280 {
+                        if let Some(it) = self.items.get(idx) {
+                            let a = self.preview.pending_anchor_px;
+                            self.preview.open(&self.gfx, &self.cfg, key, &it.windows, a.0, a.1);
+                            self.preview.clear_pending();
+                        }
+                    }
+                }
+            }
+        } else {
+            self.preview.clear_pending();
+            if self.preview.is_open() {
+                let pt = win32::get_cursor_pos();
+                if self.preview.contains_screen_pt(pt) {
+                    self.preview.leave_since = None;
+                } else {
+                    let since = *self.preview.leave_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed().as_millis() >= 220 {
+                        self.preview.begin_close();
+                    }
+                }
+            }
+        }
     }
 
     fn on_timer_fast(&mut self) {
@@ -719,6 +924,7 @@ impl AppController {
         if need_dock_redraw {
             self.render_all_docks();
         }
+        self.update_hover_preview();
         self.ensure_anim_timer();
     }
 
@@ -770,6 +976,7 @@ impl AppController {
         if any_revealed || status_changed {
             self.render_all_docks();
         }
+        self.ensure_anim_timer();
     }
 
     fn on_dock_mouse_down_left(&mut self, dock_hwnd: HWND, x_px: i32, y_px: i32) {
@@ -810,6 +1017,7 @@ impl AppController {
             dr.is_dragging = true;
             self.flyout.destroy_immediately();
             self.context_menu.destroy_immediately();
+            self.preview.destroy_immediately();
         }
 
         if dr.is_dragging {
@@ -959,6 +1167,7 @@ impl AppController {
                 if button == 0 { self.media_ctrl.next(); }
             }
             DockAction::TaskItem(idx) => {
+                self.preview.destroy_immediately();
                 let Some(item) = self.items.get(idx).cloned() else { return };
                 if button == 0 {
                     if let Some(hwnd) = item.primary_hwnd() {
@@ -1220,6 +1429,13 @@ impl AppController {
                     brightness::try_set_brightness(HWND(hwnd_raw as *mut c_void), pct);
                 });
             }
+            FlyoutAction::ToggleAppsAccordion => {
+                self.flyout.apps_expanded = !self.flyout.apps_expanded;
+                if self.flyout.apps_expanded {
+                    self.app_sessions = audio::get_app_audio_sessions();
+                }
+                self.ensure_anim_timer();
+            }
             FlyoutAction::ToggleOutputAccordion => {
                 self.flyout.output_expanded = !self.flyout.output_expanded;
                 self.ensure_anim_timer();
@@ -1228,9 +1444,24 @@ impl AppController {
                 self.flyout.input_expanded = !self.flyout.input_expanded;
                 self.ensure_anim_timer();
             }
+            FlyoutAction::SetAppVolumeSlider { key, is_sys, .. } => {
+                let pct = (frac * 100.0).round() as i32;
+                audio::set_app_session_volume(&key, is_sys, pct);
+                if let Some(s) = self.app_sessions.iter_mut().find(|s| s.key == key && s.is_system_sounds == is_sys) {
+                    s.volume_percent = pct;
+                    s.is_muted = pct == 0;
+                }
+            }
+            FlyoutAction::ToggleAppMute { key, is_sys } => {
+                audio::toggle_app_session_mute(&key, is_sys);
+                if let Some(s) = self.app_sessions.iter_mut().find(|s| s.key == key && s.is_system_sounds == is_sys) {
+                    s.is_muted = !s.is_muted;
+                }
+            }
             FlyoutAction::SelectOutputDevice(id) => {
                 audio::set_default_audio_device(&id);
                 self.output_devices = audio::get_audio_devices(false);
+                self.app_sessions = audio::get_app_audio_sessions();
                 let (v, m) = audio::get_master_volume();
                 self.volume_percent = v;
                 self.is_muted = m;
@@ -1326,11 +1557,95 @@ impl AppController {
             }
         }
     }
+
+    fn execute_preview_action(&mut self, act: PreviewAction) {
+        match act {
+            PreviewAction::FocusWindow(raw) => {
+                self.preview.begin_close();
+                let target = HWND(raw as *mut c_void);
+                win32::restore_and_focus_window(target);
+                WindowTrackerService::set_last_external_fg(target);
+                WindowTrackerService::mark_dirty();
+                self.ensure_anim_timer();
+            }
+            PreviewAction::CloseWindow(raw) => {
+                let target = HWND(raw as *mut c_void);
+                win32::close_window(target);
+                self.preview.begin_close();
+                WindowTrackerService::mark_dirty();
+                self.ensure_anim_timer();
+            }
+        }
+    }
+
+    fn open_spotlight_safe(&mut self) {
+        // ZERO-CONFLICT GUARD: never interrupt fullscreen games or fullscreen video!
+        if !self.cfg.enable_spotlight || self.fullscreen.any_fullscreen() {
+            return;
+        }
+        self.flyout.destroy_immediately();
+        self.context_menu.destroy_immediately();
+        self.preview.destroy_immediately();
+        self.spotlight.open(&self.gfx, &self.cfg, &self.items);
+        self.ensure_anim_timer();
+    }
+
+    fn execute_spotlight_action(&mut self, act: SpotlightAction) {
+        match act {
+            SpotlightAction::CopyText(txt) => copy_text_to_clipboard(&txt),
+            SpotlightAction::FocusWindow(raw) => {
+                let target = HWND(raw as *mut c_void);
+                win32::restore_and_focus_window(target);
+                WindowTrackerService::set_last_external_fg(target);
+                WindowTrackerService::mark_dirty();
+            }
+            SpotlightAction::LaunchPath { path, args, wd } => {
+                if !path.is_empty() {
+                    win32::shell_execute(&path, &args, &wd);
+                }
+            }
+            SpotlightAction::ToggleBluetooth => {
+                radios::toggle_radio_async(RadioKind::Bluetooth, Arc::clone(&self.radios));
+            }
+            SpotlightAction::ToggleWifi => {
+                radios::toggle_radio_async(RadioKind::WiFi, Arc::clone(&self.radios));
+            }
+            SpotlightAction::ToggleDarkMode => {
+                self.is_dark_mode = radios::toggle_windows_dark_mode();
+            }
+            SpotlightAction::TakeScreenshot => {
+                win32::trigger_snipping_tool();
+            }
+            SpotlightAction::LockPc => {
+                radios::lock_workstation();
+            }
+            SpotlightAction::SleepPc => {
+                win32::shell_execute("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0", "");
+            }
+            SpotlightAction::ShutdownPc => {
+                win32::shell_execute("shutdown.exe", "/s /t 0", "");
+            }
+            SpotlightAction::RestartPc => {
+                win32::shell_execute("shutdown.exe", "/r /t 0", "");
+            }
+            SpotlightAction::OpenTaskManager => {
+                win32::shell_execute("taskmgr.exe", "", "");
+            }
+            SpotlightAction::OpenNovaSettings => {
+                self.settings.open(&self.gfx, &self.cfg);
+                self.ensure_anim_timer();
+            }
+            SpotlightAction::OpenSoundSettings => {
+                win32::shell_execute("ms-settings:sound", "", "");
+            }
+        }
+    }
 }
 
 impl Drop for AppController {
     fn drop(&mut self) {
         self.set_anim_timer(false);
+        self.set_eq_timer(false);
         WORKER_STOP.store(true, Ordering::Relaxed);
     }
 }
@@ -1441,9 +1756,13 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 }
                 HK_EXIT_RESTORE => {
                     app.set_anim_timer(false);
+                    app.set_eq_timer(false);
                     WORKER_STOP.store(true, Ordering::Relaxed);
                     app.native_taskbar.restore_windows_taskbar();
                     PostQuitMessage(0);
+                }
+                HK_SPOTLIGHT => {
+                    app.open_spotlight_safe();
                 }
                 _ => {}
             });
@@ -1455,6 +1774,7 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 TIMER_ANIM => app.on_timer_anim(),
                 TIMER_FAST => app.on_timer_fast(),
                 TIMER_SLOW => app.on_timer_slow(),
+                TIMER_EQ => app.on_timer_eq(),
                 _ => {}
             });
             return LRESULT(0);
@@ -1710,7 +2030,9 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
                 with_app(|app| {
                     let data = app.flyout_data();
-                    app.flyout.on_mouse_wheel(delta, &app.gfx, &app.cfg, &data);
+                    if app.flyout.on_mouse_wheel(delta, &app.gfx, &app.cfg, &data) {
+                        app.ensure_anim_timer();
+                    }
                 });
                 return LRESULT(0);
             }
@@ -1789,6 +2111,105 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             WM_CLOSE => {
                 with_app(|app| {
                     app.settings.begin_close();
+                    app.ensure_anim_timer();
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_MOUSEMOVE => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                with_app(|app| app.preview.on_mouse_move(x, y, &app.gfx, &app.cfg));
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                with_app(|app| app.preview.on_mouse_leave(&app.gfx, &app.cfg));
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    if let Some(act) = app.preview.on_click(x, y) {
+                        app.execute_preview_action(act);
+                    }
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe extern "system" fn spotlight_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    with_app(|app| {
+                        if app.spotlight.hwnd == hwnd && app.spotlight.can_close_on_deactivate() {
+                            app.spotlight.begin_close();
+                            app.ensure_anim_timer();
+                        }
+                    });
+                }
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                let ch = wparam.0 as u32;
+                with_app(|app| {
+                    if app.spotlight.on_char(ch, &app.gfx, &app.cfg) {
+                        app.ensure_anim_timer();
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                let vk = (wparam.0 & 0xFFFF) as u16;
+                with_app(|app| {
+                    if let Some(act) = app.spotlight.on_key_down(vk, &app.gfx, &app.cfg) {
+                        app.execute_spotlight_action(act);
+                    }
+                    app.ensure_anim_timer();
+                });
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    app.spotlight.on_mouse_move(x, y, &app.gfx, &app.cfg);
+                    app.ensure_anim_timer();
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    if let Some(act) = app.spotlight.on_click(x, y) {
+                        app.execute_spotlight_action(act);
+                    }
                     app.ensure_anim_timer();
                 });
                 return LRESULT(0);

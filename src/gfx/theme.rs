@@ -88,6 +88,7 @@ pub struct ThemePalette {
     pub hover: Rgba,
     pub active_bg: Rgba,
     pub enable_liquid_glass: bool,
+    pub is_obsidian_matte: bool,
     pub sheen_intensity: f32,
     pub is_light: bool,
     pub font_family: String,
@@ -109,6 +110,8 @@ impl ThemePalette {
             hover: Rgba::parse_hex(&cfg.hover_color_hex, Rgba::from_u8(255, 255, 255, 36)),
             active_bg: Rgba::parse_hex(&cfg.active_item_background_hex, Rgba::from_u8(255, 255, 255, 46)),
             enable_liquid_glass: cfg.enable_liquid_glass,
+            is_obsidian_matte: cfg.active_theme_preset.eq_ignore_ascii_case("Soft Dark")
+                && !cfg.enable_liquid_glass,
             sheen_intensity: (cfg.glass_sheen_intensity as f32).clamp(0.0, 0.8),
             is_light,
             font_family: if cfg.font_family_name.trim().is_empty() {
@@ -117,6 +120,15 @@ impl ThemePalette {
                 cfg.font_family_name.clone()
             },
             font_size: (cfg.font_size as f32).clamp(9.0, 20.0),
+        }
+    }
+
+    /// High-contrast foreground color for icons/text rendered directly on top of a solid `accent` surface.
+    pub fn on_accent(&self, op: f32) -> Rgba {
+        if self.accent.is_light() {
+            Rgba::from_u8(14, 16, 20, (255.0 * op.clamp(0.0, 1.0)) as u8)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, op.clamp(0.0, 1.0))
         }
     }
 }
@@ -290,8 +302,33 @@ pub fn draw_liquid_glass_panel(
             dc,
             shadow_r,
             radius + expand * 0.4,
-            Rgba::new(0.0, 0.0, 0.0, 0.10 * (4 - i) as f32 / 3.0 * om),
+            Rgba::new(0.0, 0.0, 0.0, 0.13 * (4 - i) as f32 / 3.0 * om),
         );
+    }
+
+    if pal.is_obsidian_matte {
+        // Exact Settings window full-matte Obsidian Black -> Graphite -> Charcoal Gray diagonal gradient!
+        let a = (255.0 * pal.bg_opacity * om).clamp(0.0, 255.0) as u8;
+        fill_linear_gradient_rounded(
+            dc,
+            rect,
+            radius,
+            (rect.x, rect.y),
+            (rect.x + rect.w * 0.65, rect.y + rect.h),
+            &[
+                (0.0, Rgba::from_u8(12, 13, 16, a)),
+                (0.52, Rgba::from_u8(19, 21, 26, a)),
+                (1.0, Rgba::from_u8(28, 31, 37, a)),
+            ],
+        );
+        stroke_rounded_rect(
+            dc,
+            rect.inset(0.5),
+            (radius - 0.5).max(0.0),
+            Rgba::from_u8(255, 255, 255, (28.0 * om) as u8),
+            1.0,
+        );
+        return;
     }
 
     // Translucent glass base gradient
@@ -382,6 +419,42 @@ pub fn draw_glass_card(
     opacity_mult: f32,
 ) {
     let om = opacity_mult.clamp(0.0, 1.0);
+    if pal.is_obsidian_matte {
+        let (top, bot) = if active {
+            (
+                Rgba::from_u8(44, 48, 57, (255.0 * om) as u8),
+                Rgba::from_u8(34, 38, 46, (255.0 * om) as u8),
+            )
+        } else if hovered {
+            (
+                Rgba::from_u8(32, 35, 42, (255.0 * om) as u8),
+                Rgba::from_u8(36, 40, 48, (255.0 * om) as u8),
+            )
+        } else {
+            (
+                Rgba::from_u8(24, 26, 31, (255.0 * om) as u8),
+                Rgba::from_u8(29, 32, 38, (255.0 * om) as u8),
+            )
+        };
+        fill_linear_gradient_rounded(
+            dc,
+            rect,
+            radius,
+            (rect.x, rect.y),
+            (rect.x, rect.y + rect.h),
+            &[(0.0, top), (1.0, bot)],
+        );
+        let border = if active {
+            Rgba::from_u8(226, 231, 239, (90.0 * om) as u8)
+        } else if hovered {
+            Rgba::from_u8(255, 255, 255, (42.0 * om) as u8)
+        } else {
+            Rgba::from_u8(255, 255, 255, (22.0 * om) as u8)
+        };
+        stroke_rounded_rect(dc, rect.inset(0.5), (radius - 0.5).max(0.0), border, 1.0);
+        return;
+    }
+
     let fill = if active {
         pal.accent.with_alpha(if hovered { 0.34 } else { 0.25 } * om)
     } else if hovered {

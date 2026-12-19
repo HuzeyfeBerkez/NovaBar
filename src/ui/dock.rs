@@ -5,7 +5,8 @@ use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
 use crate::gfx::surface::DCompSurface;
 use crate::gfx::theme::{
     draw_cached_icon_bitmap, draw_glyph, draw_liquid_glass_panel, draw_text, ease_out_quart,
-    fill_circle, fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba, ThemePalette,
+    fill_circle, fill_linear_gradient_rounded, fill_rounded_rect, lerp, stroke_rounded_rect, RectF,
+    Rgba, ThemePalette,
 };
 use crate::services::window_tracker::TaskbarItem;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
@@ -79,10 +80,18 @@ pub struct DockWindow {
     pub media_panel_rect_dip: Option<RectF>,
     /// Per-icon smooth 120fps hover animation progress (0.0 .. 1.0)
     pub hover_lerp: HashMap<String, f32>,
+    /// Per-icon instantaneous hover velocity for localized vertical motion blur
+    pub hover_vel: HashMap<String, f32>,
     /// Per-widget smooth hover alpha fade (Start, Volume, Tray, Clock, Media buttons, etc.)
     pub widget_hover_lerp: HashMap<u8, f32>,
-    /// Per-icon smooth horizontal slide position for drag-and-drop reordering
+    /// Per-icon smooth horizontal slide position & velocity for drag-and-drop reordering
     pub slot_visual_x: HashMap<String, f32>,
+    pub slot_vel_x: HashMap<String, f32>,
+    pub drag_prev_x_dip: Option<f32>,
+    pub drag_vel_x: f32,
+    pub reveal_blur_sd: f32,
+    pub eq_phase: f32,
+    pub eq_level: f32,
     pub last_anim_tick: Instant,
 }
 
@@ -125,8 +134,15 @@ impl DockWindow {
             main_dock_rect_dip: RectF::default(),
             media_panel_rect_dip: None,
             hover_lerp: HashMap::new(),
+            hover_vel: HashMap::new(),
             widget_hover_lerp: HashMap::new(),
             slot_visual_x: HashMap::new(),
+            slot_vel_x: HashMap::new(),
+            drag_prev_x_dip: None,
+            drag_vel_x: 0.0,
+            reveal_blur_sd: 0.0,
+            eq_phase: 0.0,
+            eq_level: 0.0,
             last_anim_tick: Instant::now(),
         })
     }
@@ -169,6 +185,31 @@ impl DockWindow {
         self.hover_action.as_ref().and_then(widget_hover_code)
     }
 
+    pub fn step_media_equalizer(&mut self, is_playing: bool, dt: f32) -> bool {
+        if self.hidden_by_rule {
+            return false;
+        }
+        let tgt = if is_playing { 1.0 } else { 0.0 };
+        let k = 1.0 - (-10.0 * dt).exp();
+        let diff = tgt - self.eq_level;
+        if is_playing {
+            self.eq_phase = (self.eq_phase + dt * 2.15) % (std::f32::consts::TAU * 100.0);
+            self.eq_level += diff * k;
+            if (tgt - self.eq_level).abs() < 0.005 {
+                self.eq_level = tgt;
+            }
+            true
+        } else if diff.abs() > 0.005 {
+            self.eq_level += diff * k;
+            if (tgt - self.eq_level).abs() <= 0.005 {
+                self.eq_level = 0.0;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn needs_animation(&self, items: &[TaskbarItem]) -> bool {
         let target = if self.target_revealed { 1.0 } else { 0.0 };
         if (self.reveal_progress - target).abs() > 0.002 {
@@ -200,6 +241,10 @@ impl DockWindow {
                 return true;
             }
         }
+        // Keep animating briefly while slot-reorder glide or velocity trails settle to 0
+        if self.slot_vel_x.values().any(|&v| v.abs() > 0.4) || self.drag_vel_x.abs() > 0.4 {
+            return true;
+        }
         false
     }
 
@@ -228,21 +273,26 @@ impl DockWindow {
         let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.04);
         self.last_anim_tick = now;
 
-        // Snappy macOS-style spring-like exponential ease (~20/sec)
-        let alpha_up = 1.0 - (-22.0 * dt).exp();
-        let alpha_down = 1.0 - (-17.0 * dt).exp();
+        // Tastefully paced macOS-style spring-like exponential ease (~210ms) with instantaneous velocity tracking
+        let alpha_up = 1.0 - (-16.5 * dt).exp();
+        let alpha_down = 1.0 - (-13.0 * dt).exp();
 
         for (i, it) in items.iter().enumerate() {
             let target = self.hover_target_for_index(i);
             let cur = self.hover_lerp.entry(it.key.clone()).or_insert(0.0);
-            let diff = target - *cur;
+            let prev = *cur;
+            let diff = target - prev;
             if diff.abs() > 0.003 {
                 let a = if diff > 0.0 { alpha_up } else { alpha_down };
                 *cur += diff * a;
                 if (target - *cur).abs() <= 0.004 {
                     *cur = target;
                 }
+                let inst_vel = (*cur - prev) / dt;
+                self.hover_vel.insert(it.key.clone(), inst_vel);
                 moved = true;
+            } else {
+                self.hover_vel.remove(&it.key);
             }
         }
         // Decay & prune closed items
@@ -255,8 +305,28 @@ impl DockWindow {
                     moved = true;
                     true
                 } else {
+                    self.hover_vel.remove(k);
                     false
                 }
+            }
+        });
+        if !is_dragging {
+            self.drag_prev_x_dip = None;
+            if self.drag_vel_x.abs() > 0.25 {
+                self.drag_vel_x *= 1.0 - alpha_up;
+                moved = true;
+            } else {
+                self.drag_vel_x = 0.0;
+            }
+        }
+        // Decay slot-glide velocities when settled
+        self.slot_vel_x.retain(|_, v| {
+            *v *= 1.0 - alpha_up;
+            if v.abs() > 0.35 {
+                moved = true;
+                true
+            } else {
+                false
             }
         });
 
@@ -338,18 +408,26 @@ impl DockWindow {
             }
         }
 
-        // Advance smooth QuarticEase animation
+        // Advance smooth QuarticEase animation + analytical velocity-driven directional motion blur
         let target = if self.target_revealed { 1.0 } else { 0.0 };
         if (self.reveal_progress - target).abs() > 0.002 {
-            let dur = (cfg.animation_duration_ms as f32).clamp(110.0, 450.0) / 1000.0;
+            let dur = (cfg.animation_duration_ms as f32 + 45.0).clamp(210.0, 480.0) / 1000.0;
             let t = (self.reveal_anim_start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
             self.reveal_progress = lerp(self.reveal_anim_from, target, e);
+            let vel_norm = 4.0 * (1.0 - t).powi(3) * (target - self.reveal_anim_from).abs();
+            self.reveal_blur_sd = if cfg.enable_motion_blur && t < 0.78 {
+                (vel_norm * 1.45).min(4.8)
+            } else {
+                0.0
+            };
             if t >= 1.0 {
                 self.reveal_progress = target;
+                self.reveal_blur_sd = 0.0;
             }
             true
         } else {
+            self.reveal_blur_sd = 0.0;
             false
         }
     }
@@ -427,13 +505,26 @@ impl DockWindow {
             }
         }
 
+        if let Some(dv) = drag_visual {
+            if let Some(prev_x) = self.drag_prev_x_dip {
+                let dx = dv.cursor_x_dip - prev_x;
+                self.drag_vel_x = lerp(self.drag_vel_x, dx.clamp(-24.0, 24.0), 0.55);
+            }
+            self.drag_prev_x_dip = Some(dv.cursor_x_dip);
+        }
+
         let Some(ref surf) = self.surface else { return };
         let pal = ThemePalette::from_config(cfg);
         let win_w_dip = surf.dip_width();
         let win_h_dip = surf.dip_height();
 
+        let blur_sd = if cfg.enable_motion_blur && !fully_hidden_pill_only {
+            self.reveal_blur_sd
+        } else {
+            0.0
+        };
         self.hit_regions.clear();
-        surf.begin_draw();
+        surf.begin_draw_blurred(blur_sd, 90.0);
 
         // Always compute centered Home Indicator pill rect (in this window's DIP space)
         let pill_x = (win_w_dip - pill_w) * 0.5;
@@ -552,7 +643,11 @@ impl DockWindow {
             mod_sp,
             dock_op,
             &self.hover_lerp,
+            &self.hover_vel,
             &self.widget_hover_lerp,
+            &mut self.slot_visual_x,
+            &mut self.slot_vel_x,
+            self.drag_vel_x,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -573,7 +668,11 @@ impl DockWindow {
             mod_sp,
             dock_op,
             &self.hover_lerp,
+            &self.hover_vel,
             &self.widget_hover_lerp,
+            &mut self.slot_visual_x,
+            &mut self.slot_vel_x,
+            self.drag_vel_x,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -601,12 +700,16 @@ impl DockWindow {
             mod_sp,
             dock_op,
             &self.hover_lerp,
+            &self.hover_vel,
             &self.widget_hover_lerp,
+            &mut self.slot_visual_x,
+            &mut self.slot_vel_x,
+            self.drag_vel_x,
             drag_visual,
             &mut self.hit_regions,
         );
 
-        // Draw Separate Floating Right Liquid Glass Media Panel
+        // Draw Separate Floating Right Liquid Glass Media Panel (with Ambient Album Glow, Live Equalizer & Progress Line!)
         if show_media {
             let mrect = RectF::new(dock_rect.x + dock_rect.w + media_gap, dock_rect.y, media_w, bar_h);
             self.media_panel_rect_dip = Some(mrect);
@@ -618,6 +721,8 @@ impl DockWindow {
                 corner_r.max(12.0),
                 &status.media,
                 dock_op,
+                self.eq_phase,
+                self.eq_level,
                 &self.widget_hover_lerp,
                 &mut self.hit_regions,
             );
@@ -809,7 +914,11 @@ fn render_zone(
     mod_sp: f32,
     op: f32,
     hover_lerp: &HashMap<String, f32>,
+    hover_vel: &HashMap<String, f32>,
     widget_hover_lerp: &HashMap<u8, f32>,
+    slot_visual_x: &mut HashMap<String, f32>,
+    slot_vel_x: &mut HashMap<String, f32>,
+    drag_vel_x: f32,
     drag_visual: Option<DragVisual>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
@@ -872,16 +981,38 @@ fn render_zone(
                         continue;
                     }
                     let iw = item_slot_width(cfg, it);
-                    let rect = RectF::new(*cursor_x, iy, iw, item_h);
+                    let target_x = *cursor_x;
+                    // Smooth horizontal slot glide during drag-reordering or app open/close!
+                    let vis_x = match slot_visual_x.get_mut(&it.key) {
+                        Some(vx) => {
+                            let diff = target_x - *vx;
+                            if diff.abs() > 0.35 && diff.abs() < 260.0 {
+                                let step = diff * 0.24;
+                                *vx += step;
+                                slot_vel_x.insert(it.key.clone(), step);
+                            } else {
+                                *vx = target_x;
+                            }
+                            *vx
+                        }
+                        None => {
+                            slot_visual_x.insert(it.key.clone(), target_x);
+                            target_x
+                        }
+                    };
+                    let hit_rect = RectF::new(target_x, iy, iw, item_h);
+                    let rect = RectF::new(vis_x, iy, iw, item_h);
                     let act = DockAction::TaskItem(idx);
                     let is_dragged_slot = drag_visual.map(|d| d.item_idx == idx).unwrap_or(false);
 
                     if is_dragged_slot {
-                        fill_rounded_rect(dc, rect.inset(2.0), btn_r, pal.accent.with_alpha(0.14 * op));
-                        stroke_rounded_rect(dc, rect.inset(2.5), (btn_r - 0.5).max(0.0), pal.accent.with_alpha(0.42 * op), 1.0);
-                        floating_drag = Some((rect, it));
+                        fill_rounded_rect(dc, hit_rect.inset(2.0), btn_r, pal.accent.with_alpha(0.14 * op));
+                        stroke_rounded_rect(dc, hit_rect.inset(2.5), (btn_r - 0.5).max(0.0), pal.accent.with_alpha(0.42 * op), 1.0);
+                        floating_drag = Some((hit_rect, it));
                     } else {
                         let hov_t = hover_lerp.get(&it.key).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                        let hov_v = hover_vel.get(&it.key).copied().unwrap_or(0.0);
+                        let slot_vx = slot_vel_x.get(&it.key).copied().unwrap_or(0.0);
                         if it.is_active {
                             let bg = if cfg.active_indicator == IndicatorStyle::BackgroundGlow {
                                 pal.accent.with_alpha(0.32 * op)
@@ -905,8 +1036,31 @@ fn render_zone(
                         let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - 1.2 - lift * 0.65;
                         let icon_rect = RectF::new(ix, icon_y, draw_sz, draw_sz);
 
+                        let icon_op = if it.is_minimized { 0.72 * op } else { op };
                         if let Some(ref bmp) = it.icon {
-                            draw_cached_icon_bitmap(surf, bmp, icon_rect, if it.is_minimized { 0.72 * op } else { op });
+                            // Localized velocity-driven motion blur trail ONLY on this moving icon (keeps static dock items razor-sharp!)
+                            if cfg.enable_motion_blur {
+                                let trail_dx = (-slot_vx * 0.55).clamp(-6.5, 6.5);
+                                let trail_dy = if cfg.hover_scale_animation {
+                                    (hov_v * 0.42).clamp(-3.4, 3.4)
+                                } else {
+                                    0.0
+                                };
+                                let mag = (trail_dx * trail_dx + trail_dy * trail_dy).sqrt();
+                                if mag > 0.55 {
+                                    let s = (mag / 4.2).clamp(0.18, 1.0);
+                                    for &(frac, alpha_mul) in &[(1.0f32, 0.13f32), (0.52f32, 0.25f32)] {
+                                        let gr = RectF::new(
+                                            icon_rect.x + trail_dx * frac,
+                                            icon_rect.y + trail_dy * frac,
+                                            icon_rect.w,
+                                            icon_rect.h,
+                                        );
+                                        draw_cached_icon_bitmap(surf, bmp, gr, icon_op * alpha_mul * s);
+                                    }
+                                }
+                            }
+                            draw_cached_icon_bitmap(surf, bmp, icon_rect, icon_op);
                         } else {
                             draw_glyph(dc, gfx, "\u{E737}", icon_rect, pal.text.scale_alpha(0.85 * op), 16.0);
                         }
@@ -950,7 +1104,7 @@ fn render_zone(
                         }
                     }
 
-                    hits.push(HitRegion { rect, action: act });
+                    hits.push(HitRegion { rect: hit_rect, action: act });
                     *cursor_x += iw + item_sp;
                 }
 
@@ -965,8 +1119,6 @@ fn render_zone(
                         slot_r.w,
                         slot_r.h,
                     );
-                    fill_rounded_rect(dc, lift_r, btn_r + 1.0, pal.active_bg.scale_alpha(1.25 * op));
-                    stroke_rounded_rect(dc, lift_r.inset(0.5), btn_r, pal.accent.with_alpha(0.75 * op), 1.1);
                     let draw_sz = icon_sz + 3.5;
                     let icon_rect = RectF::new(
                         lift_r.x + (lift_r.w - draw_sz) * 0.5,
@@ -974,6 +1126,21 @@ fn render_zone(
                         draw_sz,
                         draw_sz,
                     );
+                    // Horizontal directional motion-blur trail while dragging dock icons quickly
+                    if cfg.enable_motion_blur && drag_vel_x.abs() > 1.0 {
+                        let trail = (-drag_vel_x * 0.75).clamp(-11.0, 11.0);
+                        let s = (trail.abs() / 6.0).clamp(0.2, 1.0);
+                        for &(frac, am) in &[(1.0f32, 0.14f32), (0.55f32, 0.26f32)] {
+                            let gr = RectF::new(lift_r.x + trail * frac, lift_r.y, lift_r.w, lift_r.h);
+                            fill_rounded_rect(dc, gr, btn_r + 1.0, pal.active_bg.scale_alpha(0.8 * op * am * s));
+                            if let Some(ref bmp) = it.icon {
+                                let ir = RectF::new(icon_rect.x + trail * frac, icon_rect.y, icon_rect.w, icon_rect.h);
+                                draw_cached_icon_bitmap(surf, bmp, ir, op * am * s);
+                            }
+                        }
+                    }
+                    fill_rounded_rect(dc, lift_r, btn_r + 1.0, pal.active_bg.scale_alpha(1.25 * op));
+                    stroke_rounded_rect(dc, lift_r.inset(0.5), btn_r, pal.accent.with_alpha(0.75 * op), 1.1);
                     if let Some(ref bmp) = it.icon {
                         draw_cached_icon_bitmap(surf, bmp, icon_rect, op);
                     } else {
@@ -1142,35 +1309,84 @@ fn render_floating_media_panel(
     radius: f32,
     media: &MediaState,
     op: f32,
+    eq_phase: f32,
+    eq_level: f32,
     widget_hover_lerp: &HashMap<u8, f32>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
     let dc = &surf.dc;
     draw_liquid_glass_panel(dc, rect, radius, pal, op);
 
-    let art_sz = (rect.h - 14.0).clamp(24.0, 38.0);
-    let art_rect = RectF::new(rect.x + 8.0, rect.y + (rect.h - art_sz) * 0.5, art_sz, art_sz);
+    // 1. Subtle Ambient Album-Art Color Glow softly bleeding across the glass surface
+    let glow_col = if let Some((r, g, b)) = media.dominant_rgb {
+        Rgba::new(r, g, b, 1.0)
+    } else {
+        pal.accent
+    };
+    if media.has_media {
+        fill_linear_gradient_rounded(
+            dc,
+            rect.inset(0.8),
+            (radius - 0.8).max(0.0),
+            (rect.x, rect.y + rect.h * 0.5),
+            (rect.x + rect.w * 0.78, rect.y + rect.h * 0.5),
+            &[
+                (0.0, glow_col.with_alpha(0.24 * op)),
+                (0.42, glow_col.with_alpha(0.09 * op)),
+                (1.0, glow_col.with_alpha(0.0)),
+            ],
+        );
+        // Subtle tinted rim accent on the left edge
+        stroke_rounded_rect(
+            dc,
+            rect.inset(0.6),
+            (radius - 0.6).max(0.0),
+            glow_col.with_alpha(0.22 * op),
+            0.85,
+        );
+    }
+
+    let art_sz = (rect.h - 15.0).clamp(24.0, 38.0);
+    let art_rect = RectF::new(rect.x + 8.0, rect.y + (rect.h - art_sz) * 0.5 - 0.6, art_sz, art_sz);
     fill_rounded_rect(dc, art_rect, 7.0, Rgba::new(1.0, 1.0, 1.0, 0.08 * op));
     if let Some(ref bmp) = media.album_art {
         draw_cached_icon_bitmap(surf, bmp, art_rect, op);
     } else {
-        draw_glyph(dc, gfx, "\u{E8D6}", art_rect, pal.accent.scale_alpha(0.9 * op), 15.0);
+        draw_glyph(dc, gfx, "\u{E8D6}", art_rect, glow_col.scale_alpha(0.9 * op), 15.0);
     }
 
     let btn_sz = 24.0;
-    let by = rect.y + (rect.h - btn_sz) * 0.5;
+    let by = rect.y + (rect.h - btn_sz) * 0.5 - 0.6;
     let next_r = RectF::new(rect.x + rect.w - btn_sz - 7.0, by, btn_sz, btn_sz);
     let play_r = RectF::new(next_r.x - btn_sz - 2.0, by, btn_sz, btn_sz);
     let prev_r = RectF::new(play_r.x - btn_sz - 2.0, by, btn_sz, btn_sz);
 
+    // 2. Minimal 4-Bar Apple Music Style Live Equalizer right beside the track info
+    let eq_w = if media.has_media { 18.0 } else { 0.0 };
+    let eq_x = prev_r.x - eq_w - 3.0;
+    if media.has_media {
+        let eq_base_y = rect.y + rect.h * 0.5 + 5.5;
+        let max_bar_h = 12.0;
+        let freqs = [3.1f32, 4.4, 3.6, 5.1];
+        let phases = [0.0f32, 1.45, 2.8, 4.15];
+        for i in 0..4 {
+            let wave = 0.5 + 0.5 * (eq_phase * freqs[i] + phases[i]).sin();
+            let h = lerp(2.4, 3.2 + wave * (max_bar_h - 3.2), eq_level);
+            let bx = eq_x + i as f32 * 4.0;
+            let bar_r = RectF::new(bx, eq_base_y - h, 2.2, h);
+            let alpha = lerp(0.38, 0.92, eq_level) * op;
+            fill_rounded_rect(dc, bar_r, 1.1, glow_col.with_alpha(alpha));
+        }
+    }
+
     let text_x = art_rect.x + art_rect.w + 8.0;
-    let text_w = (prev_r.x - text_x - 4.0).max(20.0);
+    let text_w = (eq_x - text_x - 4.0).max(20.0);
 
     draw_text(
         dc,
         gfx,
         &media.title,
-        RectF::new(text_x, rect.y + 6.0, text_w, rect.h * 0.44),
+        RectF::new(text_x, rect.y + 5.0, text_w, rect.h * 0.44),
         pal.text.scale_alpha(op),
         &pal.font_family,
         11.5,
@@ -1183,7 +1399,7 @@ fn render_floating_media_panel(
         dc,
         gfx,
         &media.artist,
-        RectF::new(text_x, rect.y + rect.h * 0.48, text_w, rect.h * 0.42),
+        RectF::new(text_x, rect.y + rect.h * 0.46, text_w, rect.h * 0.40),
         pal.muted.scale_alpha(op),
         &pal.font_family,
         10.0,
@@ -1202,10 +1418,10 @@ fn render_floating_media_panel(
         let ht = widget_hov(widget_hover_lerp, &act);
         if is_play {
             let bg = Rgba::new(
-                lerp(pal.hover.r, pal.accent.r, ht),
-                lerp(pal.hover.g, pal.accent.g, ht),
-                lerp(pal.hover.b, pal.accent.b, ht),
-                lerp(pal.hover.a * 0.9, 0.42, ht) * op,
+                lerp(pal.hover.r, glow_col.r, ht),
+                lerp(pal.hover.g, glow_col.g, ht),
+                lerp(pal.hover.b, glow_col.b, ht),
+                lerp(pal.hover.a * 0.9, 0.46, ht) * op,
             );
             fill_rounded_rect(dc, br, 12.0, bg);
         } else if ht > 0.01 {
@@ -1213,5 +1429,23 @@ fn render_floating_media_panel(
         }
         draw_glyph(dc, gfx, glyph, br, pal.text.scale_alpha(op), if is_play { 11.5 } else { 10.5 });
         hits.push(HitRegion { rect: br, action: act });
+    }
+
+    // 3. Sleek Bottom-Edge Song Progress Line (interpolated smoothly from SMTC timeline!)
+    if let Some(prog) = media.live_progress() {
+        let pad_x = (radius * 0.72).clamp(10.0, 18.0);
+        let track_w = (rect.w - pad_x * 2.0).max(20.0);
+        let bar_y = rect.y + rect.h - 3.6;
+        let track_r = RectF::new(rect.x + pad_x, bar_y, track_w, 2.2);
+        fill_rounded_rect(dc, track_r, 1.1, Rgba::new(1.0, 1.0, 1.0, 0.13 * op));
+        let fill_w = (track_w * prog).clamp(0.0, track_w);
+        if fill_w > 1.0 {
+            fill_rounded_rect(
+                dc,
+                RectF::new(track_r.x, track_r.y, fill_w, track_r.h),
+                1.1,
+                glow_col.with_alpha(0.92 * op),
+            );
+        }
     }
 }

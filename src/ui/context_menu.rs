@@ -275,7 +275,7 @@ impl GlassContextMenu {
         if self.closing_at.is_some() {
             return true;
         }
-        self.opened_at.elapsed().as_millis() < 220
+        self.opened_at.elapsed().as_millis() < 255
     }
 
     pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32, gfx: &GfxContext, cfg: &TaskbarConfig) {
@@ -317,7 +317,7 @@ impl GlassContextMenu {
             return;
         }
         if let Some(closed) = self.closing_at {
-            if closed.elapsed().as_millis() >= 130 {
+            if closed.elapsed().as_millis() >= 170 {
                 self.destroy_immediately();
                 return;
             }
@@ -331,20 +331,23 @@ impl GlassContextMenu {
         let w = surf.dip_width();
         let h = surf.dip_height();
 
-        let (op, y_off) = if let Some(closed) = self.closing_at {
-            let t = (closed.elapsed().as_secs_f32() / 0.125).clamp(0.0, 1.0);
+        let (op, y_off, trans_blur) = if let Some(closed) = self.closing_at {
+            let t = (closed.elapsed().as_secs_f32() / 0.165).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
-            (1.0 - e, e * 6.0)
+            let vel = if t < 0.85 { 4.0 * (1.0 - t).powi(3) } else { 0.0 };
+            (1.0 - e, e * 10.0, (vel * 1.1).min(3.5))
         } else {
-            let t = (self.opened_at.elapsed().as_secs_f32() / 0.175).clamp(0.0, 1.0);
+            let t = (self.opened_at.elapsed().as_secs_f32() / 0.225).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
-            (e, (1.0 - e) * 7.0)
+            let vel = if t < 0.78 { 4.0 * (1.0 - t).powi(3) } else { 0.0 };
+            (e, (1.0 - e) * 13.0, (vel * 1.15).min(3.9))
         };
 
+        let blur_sd = if cfg.enable_motion_blur { trans_blur } else { 0.0 };
         let pad = 10.0;
         let panel = RectF::new(pad, pad + y_off, w - pad * 2.0, h - pad * 2.0);
 
-        surf.begin_draw();
+        surf.begin_draw_blurred(blur_sd, 90.0);
         draw_liquid_glass_panel(&surf.dc, panel, 13.0, &pal, op);
 
         self.hit_regions.clear();

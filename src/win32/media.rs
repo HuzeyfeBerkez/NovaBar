@@ -1,5 +1,6 @@
 use crate::win32::icons::IconBitmap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -22,7 +23,26 @@ pub struct MediaState {
     pub artist: String,
     pub source_app: String,
     pub album_art: Option<Arc<IconBitmap>>,
+    pub dominant_rgb: Option<(f32, f32, f32)>,
+    pub position_secs: f32,
+    pub duration_secs: f32,
+    pub timeline_sampled_at: Instant,
     pub art_key: String,
+}
+
+impl MediaState {
+    /// Returns live interpolated playback progress in 0.0..=1.0 when duration is known.
+    pub fn live_progress(&self) -> Option<f32> {
+        if !self.has_media || self.duration_secs <= 1.0 {
+            return None;
+        }
+        let elapsed = if self.is_playing {
+            self.timeline_sampled_at.elapsed().as_secs_f32().clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
+        Some(((self.position_secs + elapsed) / self.duration_secs).clamp(0.0, 1.0))
+    }
 }
 
 impl Default for MediaState {
@@ -34,6 +54,10 @@ impl Default for MediaState {
             artist: "Spotify, YouTube veya tarayıcı".to_string(),
             source_app: String::new(),
             album_art: None,
+            dominant_rgb: None,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            timeline_sampled_at: Instant::now(),
             art_key: String::new(),
         }
     }
@@ -57,9 +81,11 @@ impl MediaController {
     pub fn refresh_async(&self) {
         let state = Arc::clone(&self.state);
         std::thread::spawn(move || {
-            let prev_art_key = state.lock().map(|g| g.art_key.clone()).unwrap_or_default();
-            let prev_art = state.lock().ok().and_then(|g| g.album_art.clone());
-            let next = query_media_blocking(&prev_art_key, prev_art);
+            let (prev_art_key, prev_art, prev_dom) = state
+                .lock()
+                .map(|g| (g.art_key.clone(), g.album_art.clone(), g.dominant_rgb))
+                .unwrap_or_default();
+            let next = query_media_blocking(&prev_art_key, prev_art, prev_dom);
             if let Ok(mut g) = state.lock() {
                 *g = next;
             }
@@ -77,9 +103,11 @@ impl MediaController {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(120));
-            let prev_art_key = state.lock().map(|g| g.art_key.clone()).unwrap_or_default();
-            let prev_art = state.lock().ok().and_then(|g| g.album_art.clone());
-            let next = query_media_blocking(&prev_art_key, prev_art);
+            let (prev_art_key, prev_art, prev_dom) = state
+                .lock()
+                .map(|g| (g.art_key.clone(), g.album_art.clone(), g.dominant_rgb))
+                .unwrap_or_default();
+            let next = query_media_blocking(&prev_art_key, prev_art, prev_dom);
             if let Ok(mut g) = state.lock() {
                 *g = next;
             }
@@ -97,7 +125,7 @@ impl MediaController {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(220));
-            let next = query_media_blocking("", None);
+            let next = query_media_blocking("", None, None);
             if let Ok(mut g) = state.lock() {
                 *g = next;
             }
@@ -115,7 +143,7 @@ impl MediaController {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(220));
-            let next = query_media_blocking("", None);
+            let next = query_media_blocking("", None, None);
             if let Ok(mut g) = state.lock() {
                 *g = next;
             }
@@ -123,7 +151,11 @@ impl MediaController {
     }
 }
 
-fn query_media_blocking(prev_art_key: &str, prev_art: Option<Arc<IconBitmap>>) -> MediaState {
+fn query_media_blocking(
+    prev_art_key: &str,
+    prev_art: Option<Arc<IconBitmap>>,
+    prev_dom: Option<(f32, f32, f32)>,
+) -> MediaState {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -172,15 +204,31 @@ fn query_media_blocking(prev_art_key: &str, prev_art: Option<Arc<IconBitmap>>) -
         .unwrap_or_else(|| source_app.clone());
 
     let art_key = format!("{}|{}|{}", title, raw_artist, source_app);
-    let album_art = if art_key == prev_art_key && prev_art.is_some() {
-        prev_art
+    let (album_art, dominant_rgb) = if art_key == prev_art_key && prev_art.is_some() {
+        (prev_art, prev_dom)
     } else {
-        props
+        let art = props
             .as_ref()
             .and_then(|p| p.Thumbnail().ok())
             .and_then(|thumb| decode_thumbnail(thumb))
-            .map(Arc::new)
+            .map(Arc::new);
+        let dom = art.as_deref().and_then(extract_vibrant_color);
+        (art, dom)
     };
+
+    // Query live playback timeline (Position & Duration) for smooth progress bar
+    let (position_secs, duration_secs) = session
+        .GetTimelineProperties()
+        .ok()
+        .map(|tl| {
+            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64 / 10_000_000.0;
+            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64 / 10_000_000.0;
+            let pos = tl.Position().map(|t| t.Duration).unwrap_or(0) as f64 / 10_000_000.0;
+            let dur = (end - start).max(0.0) as f32;
+            let rel_pos = (pos - start).max(0.0) as f32;
+            (rel_pos, dur)
+        })
+        .unwrap_or((0.0, 0.0));
 
     MediaState {
         has_media: true,
@@ -189,8 +237,65 @@ fn query_media_blocking(prev_art_key: &str, prev_art: Option<Arc<IconBitmap>>) -
         artist: raw_artist,
         source_app,
         album_art,
+        dominant_rgb,
+        position_secs,
+        duration_secs,
+        timeline_sampled_at: Instant::now(),
         art_key,
     }
+}
+
+/// Extracts a pleasant, saturation-weighted dominant RGB accent color (0..1) from an album cover.
+fn extract_vibrant_color(bmp: &IconBitmap) -> Option<(f32, f32, f32)> {
+    let px_count = (bmp.width * bmp.height) as usize;
+    if px_count == 0 || bmp.bgra.len() < px_count * 4 {
+        return None;
+    }
+    let step = (px_count / 256).max(1);
+    let mut r_sum = 0.0f32;
+    let mut g_sum = 0.0f32;
+    let mut b_sum = 0.0f32;
+    let mut w_sum = 0.0f32;
+
+    for idx in (0..px_count).step_by(step) {
+        let base = idx * 4;
+        let a = bmp.bgra[base + 3] as f32 / 255.0;
+        if a < 0.25 {
+            continue;
+        }
+        let b = (bmp.bgra[base] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let g = (bmp.bgra[base + 1] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let r = (bmp.bgra[base + 2] as f32 / 255.0 / a).clamp(0.0, 1.0);
+
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let sat = if max_c > 0.01 { (max_c - min_c) / max_c } else { 0.0 };
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Favor colorful mid-bright tones; avoid pure black/white pixels
+        if lum < 0.08 || lum > 0.94 {
+            continue;
+        }
+        let weight = 0.15 + sat * sat * 2.4;
+        r_sum += r * weight;
+        g_sum += g * weight;
+        b_sum += b * weight;
+        w_sum += weight;
+    }
+    if w_sum < 0.01 {
+        return None;
+    }
+    let mut r = (r_sum / w_sum).clamp(0.0, 1.0);
+    let mut g = (g_sum / w_sum).clamp(0.0, 1.0);
+    let mut b = (b_sum / w_sum).clamp(0.0, 1.0);
+    // Gently lift luminance so dark album art still produces a clean ambient glow on dark glass
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if lum < 0.36 {
+        let boost = (0.36 - lum) * 0.75;
+        r = (r + boost).min(1.0);
+        g = (g + boost).min(1.0);
+        b = (b + boost).min(1.0);
+    }
+    Some((r, g, b))
 }
 
 fn decode_thumbnail(thumb: windows::Storage::Streams::IRandomAccessStreamReference) -> Option<IconBitmap> {

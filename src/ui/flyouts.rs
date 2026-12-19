@@ -9,7 +9,7 @@ use crate::gfx::theme::{
 use crate::services::tray_proxy::BackgroundTrayApp;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
 use crate::win32;
-use crate::win32::audio::AudioDeviceInfo;
+use crate::win32::audio::{AppAudioSession, AudioDeviceInfo};
 use crate::win32::media::MediaState;
 use crate::win32::radios::{NetworkInfo, RadioSnapshot, SystemMetrics};
 use std::time::Instant;
@@ -51,9 +51,12 @@ pub enum FlyoutAction {
     SetVolumeSlider(RectF),
     SetBrightnessSlider(RectF),
     ToggleMute,
-    // Volume accordions
+    // Volume accordions + Per-App Volume Mixer
+    ToggleAppsAccordion,
     ToggleOutputAccordion,
     ToggleInputAccordion,
+    SetAppVolumeSlider { key: String, is_sys: bool, rect: RectF },
+    ToggleAppMute { key: String, is_sys: bool },
     SelectOutputDevice(String),
     SelectInputDevice(String),
     // Calendar & Pomodoro / Stopwatch
@@ -83,6 +86,7 @@ pub struct FlyoutData {
     pub metrics: SystemMetrics,
     pub output_devices: Vec<AudioDeviceInfo>,
     pub input_devices: Vec<AudioDeviceInfo>,
+    pub app_sessions: Vec<AppAudioSession>,
     pub tray_apps: Vec<BackgroundTrayApp>,
 }
 
@@ -102,12 +106,17 @@ pub struct FlyoutHost {
     dragging_slider: Option<FlyoutAction>,
 
     // Volume accordion smooth animation state
+    pub apps_expanded: bool,
     pub output_expanded: bool,
     pub input_expanded: bool,
+    apps_anim: f32,
     output_anim: f32,
     input_anim: f32,
+    accordion_vel: f32,
     last_anim_tick: Instant,
     pub scroll_y: f32,
+    target_scroll_y: f32,
+    scroll_vel: f32,
     max_scroll_y: f32,
 
     // Calendar & Timer state
@@ -138,12 +147,17 @@ impl FlyoutHost {
             hit_regions: Vec::new(),
             hover_idx: None,
             dragging_slider: None,
+            apps_expanded: false,
             output_expanded: false,
             input_expanded: false,
+            apps_anim: 0.0,
             output_anim: 0.0,
             input_anim: 0.0,
+            accordion_vel: 0.0,
             last_anim_tick: Instant::now(),
             scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            scroll_vel: 0.0,
             max_scroll_y: 0.0,
             cal_year: now.year,
             cal_month: now.month,
@@ -194,11 +208,16 @@ impl FlyoutHost {
         self.dpi_scale = dpi;
         self.anchor_px = (anchor_x_px, anchor_y_px);
         self.kind = Some(kind);
+        self.apps_expanded = false;
         self.output_expanded = false;
         self.input_expanded = false;
+        self.apps_anim = 0.0;
         self.output_anim = 0.0;
         self.input_anim = 0.0;
+        self.accordion_vel = 0.0;
         self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        self.scroll_vel = 0.0;
         self.hover_idx = None;
         self.dragging_slider = None;
 
@@ -259,13 +278,18 @@ impl FlyoutHost {
         if self.hwnd.is_invalid() {
             return false;
         }
-        if self.closing_at.is_some() || self.opened_at.elapsed().as_millis() < 240 {
+        if self.closing_at.is_some() || self.opened_at.elapsed().as_millis() < 295 {
             return true;
         }
         if self.kind == Some(FlyoutKind::Volume) {
+            let at = if self.apps_expanded { 1.0 } else { 0.0 };
             let ot = if self.output_expanded { 1.0 } else { 0.0 };
             let it = if self.input_expanded { 1.0 } else { 0.0 };
-            if (self.output_anim - ot).abs() > 0.01 || (self.input_anim - it).abs() > 0.01 {
+            if (self.apps_anim - at).abs() > 0.008
+                || (self.output_anim - ot).abs() > 0.008
+                || (self.input_anim - it).abs() > 0.008
+                || (self.scroll_y - self.target_scroll_y).abs() > 0.35
+            {
                 return true;
             }
         }
@@ -292,38 +316,70 @@ impl FlyoutHost {
             return;
         }
         if let Some(closed) = self.closing_at {
-            if closed.elapsed().as_millis() >= 145 {
+            if closed.elapsed().as_millis() >= 190 {
                 self.destroy_immediately();
                 return;
             }
         }
 
-        // Frame-rate-independent smooth 120fps accordion animation for Volume Flyout!
+        // Frame-rate-independent smooth 120fps accordion & kinetic scroll animation for Volume Flyout!
         if self.kind == Some(FlyoutKind::Volume) {
             let now = Instant::now();
             let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
             self.last_anim_tick = now;
-            let k = 1.0 - (-18.0 * dt).exp();
+            let k = 1.0 - (-13.5 * dt).exp();
+            let k_scroll = 1.0 - (-15.0 * dt).exp();
+            let at = if self.apps_expanded { 1.0 } else { 0.0 };
             let ot = if self.output_expanded { 1.0 } else { 0.0 };
             let it = if self.input_expanded { 1.0 } else { 0.0 };
             let mut changed = false;
+            let mut acc_v = 0.0f32;
+            if (self.apps_anim - at).abs() > 0.004 {
+                let prev = self.apps_anim;
+                self.apps_anim += (at - self.apps_anim) * k;
+                if (self.apps_anim - at).abs() <= 0.007 {
+                    self.apps_anim = at;
+                }
+                acc_v = acc_v.max(((self.apps_anim - prev) / dt).abs());
+                changed = true;
+            }
             if (self.output_anim - ot).abs() > 0.004 {
+                let prev = self.output_anim;
                 self.output_anim += (ot - self.output_anim) * k;
-                if (self.output_anim - ot).abs() <= 0.008 {
+                if (self.output_anim - ot).abs() <= 0.007 {
                     self.output_anim = ot;
                 }
+                acc_v = acc_v.max(((self.output_anim - prev) / dt).abs());
                 changed = true;
             }
             if (self.input_anim - it).abs() > 0.004 {
+                let prev = self.input_anim;
                 self.input_anim += (it - self.input_anim) * k;
-                if (self.input_anim - it).abs() <= 0.008 {
+                if (self.input_anim - it).abs() <= 0.007 {
                     self.input_anim = it;
                 }
+                acc_v = acc_v.max(((self.input_anim - prev) / dt).abs());
                 changed = true;
             }
+            self.accordion_vel = acc_v;
+
+            if (self.scroll_y - self.target_scroll_y).abs() > 0.25 {
+                let prev_s = self.scroll_y;
+                self.scroll_y += (self.target_scroll_y - self.scroll_y) * k_scroll;
+                if (self.scroll_y - self.target_scroll_y).abs() <= 0.35 {
+                    self.scroll_y = self.target_scroll_y;
+                }
+                self.scroll_vel = ((self.scroll_y - prev_s) / dt).abs();
+            } else {
+                self.scroll_vel = 0.0;
+            }
+
             if changed {
                 self.sync_window_size(cfg, data);
             }
+        } else {
+            self.accordion_vel = 0.0;
+            self.scroll_vel = 0.0;
         }
 
         self.render(gfx, cfg, data);
@@ -364,13 +420,15 @@ impl FlyoutHost {
                 (w + pad, h.clamp(160.0, 680.0) + pad)
             }
             Some(FlyoutKind::Volume) => {
-                let w = 328.0;
+                let w = 336.0;
+                let app_rows = data.app_sessions.len().max(1) as f32;
                 let out_rows = data.output_devices.len().max(1) as f32;
                 let in_rows = data.input_devices.len().max(1) as f32;
+                let apps_h = (app_rows * 48.0 + 10.0).min(198.0) * self.apps_anim;
                 let out_h = (out_rows * 34.0 + 10.0).min(156.0) * self.output_anim;
                 let in_h = (in_rows * 34.0 + 10.0).min(156.0) * self.input_anim;
-                let h = 112.0 + 50.0 + out_h + 50.0 + in_h + 38.0;
-                (w + pad, h.min(540.0) + pad)
+                let h = 112.0 + 52.0 + apps_h + 52.0 + out_h + 52.0 + in_h + 40.0;
+                (w + pad, h.min(580.0) + pad)
             }
             Some(FlyoutKind::Network) => (336.0 + pad, 250.0 + pad),
             Some(FlyoutKind::Calendar) => (356.0 + pad, 468.0 + pad),
@@ -429,7 +487,9 @@ impl FlyoutHost {
 
         if let Some(ref drag) = self.dragging_slider {
             match drag {
-                FlyoutAction::SetVolumeSlider(r) | FlyoutAction::SetBrightnessSlider(r) => {
+                FlyoutAction::SetVolumeSlider(r)
+                | FlyoutAction::SetBrightnessSlider(r)
+                | FlyoutAction::SetAppVolumeSlider { rect: r, .. } => {
                     let frac = ((dx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
                     return Some((drag.clone(), frac));
                 }
@@ -462,7 +522,9 @@ impl FlyoutHost {
             .map(|r| r.action.clone())?;
 
         match &act {
-            FlyoutAction::SetVolumeSlider(r) | FlyoutAction::SetBrightnessSlider(r) => {
+            FlyoutAction::SetVolumeSlider(r)
+            | FlyoutAction::SetBrightnessSlider(r)
+            | FlyoutAction::SetAppVolumeSlider { rect: r, .. } => {
                 let frac = ((dx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
                 self.dragging_slider = Some(act.clone());
                 Some((act, frac))
@@ -492,11 +554,14 @@ impl FlyoutHost {
         }
     }
 
-    pub fn on_mouse_wheel(&mut self, delta: i32, gfx: &GfxContext, cfg: &TaskbarConfig, data: &FlyoutData) {
+    pub fn on_mouse_wheel(&mut self, delta: i32, _gfx: &GfxContext, _cfg: &TaskbarConfig, _data: &FlyoutData) -> bool {
         if self.max_scroll_y > 0.5 {
-            self.scroll_y = (self.scroll_y - (delta as f32 / 120.0) * 34.0).clamp(0.0, self.max_scroll_y);
-            self.render(gfx, cfg, data);
+            self.target_scroll_y = (self.target_scroll_y - (delta as f32 / 120.0) * 52.0)
+                .clamp(0.0, self.max_scroll_y);
+            self.last_anim_tick = Instant::now();
+            return true;
         }
+        false
     }
 
     pub fn render(&mut self, gfx: &GfxContext, cfg: &TaskbarConfig, data: &FlyoutData) {
@@ -510,14 +575,24 @@ impl FlyoutHost {
         let h = surf.dip_height();
         let dc = surf.dc.clone();
 
-        let (op, y_off) = if let Some(closed) = self.closing_at {
-            let t = (closed.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+        let (op, y_off, trans_blur) = if let Some(closed) = self.closing_at {
+            let t = (closed.elapsed().as_secs_f32() / 0.185).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
-            (1.0 - e, e * 10.0)
+            let vel = if t < 0.85 { 4.0 * (1.0 - t).powi(3) } else { 0.0 };
+            (1.0 - e, e * 14.0, (vel * 1.25).min(4.2))
         } else {
-            let t = (self.opened_at.elapsed().as_secs_f32() / 0.21).clamp(0.0, 1.0);
+            let t = (self.opened_at.elapsed().as_secs_f32() / 0.265).clamp(0.0, 1.0);
             let e = ease_out_quart(t);
-            (e, (1.0 - e) * 12.0)
+            let vel = if t < 0.78 { 4.0 * (1.0 - t).powi(3) } else { 0.0 };
+            (e, (1.0 - e) * 18.0, (vel * 1.35).min(4.6))
+        };
+
+        let acc_blur = (self.accordion_vel * 0.45).min(2.8);
+        let scr_blur = (self.scroll_vel * 0.0045).min(2.2);
+        let blur_sd = if cfg.enable_motion_blur {
+            trans_blur.max(acc_blur).max(scr_blur)
+        } else {
+            0.0
         };
 
         let pad = 12.0;
@@ -531,12 +606,12 @@ impl FlyoutHost {
         self.hit_regions.clear();
         self.max_scroll_y = 0.0;
 
-        surf.begin_draw();
+        surf.begin_draw_blurred(blur_sd, 90.0);
         draw_liquid_glass_panel(&surf.dc, panel, radius, &pal, op);
 
         match kind {
             FlyoutKind::ControlCenter => self.render_control_center(&surf, gfx, cfg, &pal, panel, data, op),
-            FlyoutKind::Volume => self.render_volume(&dc, gfx, &pal, panel, data, op),
+            FlyoutKind::Volume => self.render_volume(&surf, gfx, &pal, panel, data, op),
             FlyoutKind::Network => self.render_network(&dc, gfx, &pal, panel, data, op),
             FlyoutKind::Calendar => self.render_calendar(&dc, gfx, &pal, panel, op),
             FlyoutKind::Tray => self.render_tray(&surf, gfx, &pal, panel, data, op),
@@ -591,7 +666,7 @@ impl FlyoutHost {
             let wifi_active = data.radios.wifi_on || data.network.is_online;
             draw_glass_card(&dc, wifi_r, 14.0, pal, wifi_active, wifi_hov, op);
             fill_circle(&dc, wifi_r.x + 24.0, wifi_r.y + 34.0, 15.0, if wifi_active { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.14 * op) });
-            draw_glyph(&dc, gfx, data.network.glyph, RectF::new(wifi_r.x + 9.0, wifi_r.y + 19.0, 30.0, 30.0), Rgba::new(1.0, 1.0, 1.0, op), 14.0);
+            draw_glyph(&dc, gfx, data.network.glyph, RectF::new(wifi_r.x + 9.0, wifi_r.y + 19.0, 30.0, 30.0), if wifi_active { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) }, 14.0);
             draw_text(&dc, gfx, if data.radios.has_wifi { "Wi-Fi" } else { "Ağ" }, RectF::new(wifi_r.x + 46.0, wifi_r.y + 15.0, wifi_r.w - 52.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
             let wsub = if data.radios.has_wifi { &data.radios.wifi_subtitle } else if data.network.is_online { "Ethernet" } else { "Bağlı değil" };
             draw_text(&dc, gfx, wsub, RectF::new(wifi_r.x + 46.0, wifi_r.y + 35.0, wifi_r.w - 52.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
@@ -599,7 +674,7 @@ impl FlyoutHost {
             let bt_hov = self.push_hit(bt_r, FlyoutAction::ToggleBluetooth);
             draw_glass_card(&dc, bt_r, 14.0, pal, data.radios.bluetooth_on, bt_hov, op);
             fill_circle(&dc, bt_r.x + 24.0, bt_r.y + 34.0, 15.0, if data.radios.bluetooth_on { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.14 * op) });
-            draw_glyph(&dc, gfx, "\u{E702}", RectF::new(bt_r.x + 9.0, bt_r.y + 19.0, 30.0, 30.0), Rgba::new(1.0, 1.0, 1.0, op), 14.0);
+            draw_glyph(&dc, gfx, "\u{E702}", RectF::new(bt_r.x + 9.0, bt_r.y + 19.0, 30.0, 30.0), if data.radios.bluetooth_on { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) }, 14.0);
             draw_text(&dc, gfx, "Bluetooth", RectF::new(bt_r.x + 46.0, bt_r.y + 15.0, bt_r.w - 52.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
             draw_text(&dc, gfx, &data.radios.bluetooth_subtitle, RectF::new(bt_r.x + 46.0, bt_r.y + 35.0, bt_r.w - 52.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
             y += 78.0;
@@ -744,42 +819,45 @@ impl FlyoutHost {
 
     fn render_volume(
         &mut self,
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        surf: &DCompSurface,
         gfx: &GfxContext,
         pal: &ThemePalette,
         panel: RectF,
         data: &FlyoutData,
         op: f32,
     ) {
+        let dc = &surf.dc;
         let x = panel.x + 14.0;
         let cw = panel.w - 28.0;
         let mut y = panel.y + 14.0;
 
         // Top Volume Slider Card
-        draw_text(&dc, gfx, "Ses Kontrolü", RectF::new(x, y, cw - 70.0, 22.0), pal.text.scale_alpha(op), &pal.font_family, 14.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
+        draw_text(dc, gfx, "Ses Kontrolü", RectF::new(x, y, cw - 70.0, 22.0), pal.text.scale_alpha(op), &pal.font_family, 14.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
         let pct_txt = if data.is_muted { "Sessiz".into() } else { format!("{}%", data.volume_percent) };
-        draw_text(&dc, gfx, &pct_txt, RectF::new(x + cw - 70.0, y, 70.0, 22.0), pal.accent.scale_alpha(op), &pal.font_family, 13.5, Weight::Bold, HAlign::Right, VAlign::Center, false);
+        draw_text(dc, gfx, &pct_txt, RectF::new(x + cw - 70.0, y, 70.0, 22.0), pal.accent.scale_alpha(op), &pal.font_family, 13.5, Weight::Bold, HAlign::Right, VAlign::Center, false);
         y += 30.0;
 
         let scard = RectF::new(x, y, cw, 46.0);
-        draw_glass_card(&dc, scard, 13.0, pal, false, false, op);
+        draw_glass_card(dc, scard, 13.0, pal, false, false, op);
         let mbtn = RectF::new(scard.x + 8.0, scard.y + 8.0, 30.0, 30.0);
         let mh = self.push_hit(mbtn, FlyoutAction::ToggleMute);
-        if mh { fill_rounded_rect(&dc, mbtn, 8.0, pal.hover.scale_alpha(op)); }
-        draw_glyph(&dc, gfx, data.volume_glyph, mbtn, pal.text.scale_alpha(op), 15.0);
+        if mh { fill_rounded_rect(dc, mbtn, 8.0, pal.hover.scale_alpha(op)); }
+        draw_glyph(dc, gfx, data.volume_glyph, mbtn, pal.text.scale_alpha(op), 15.0);
         let srect = RectF::new(scard.x + 44.0, scard.y + 11.0, scard.w - 58.0, 24.0);
         let sh = self.push_hit(srect, FlyoutAction::SetVolumeSlider(srect));
-        draw_modern_slider(&dc, srect, if data.is_muted { 0.0 } else { data.volume_percent as f32 / 100.0 }, pal.accent, sh, op);
+        draw_modern_slider(dc, srect, if data.is_muted { 0.0 } else { data.volume_percent as f32 / 100.0 }, pal.accent, sh, op);
         y += 56.0;
 
-        // Scrollable Accordion Area for Output & Input Devices (with thin arrowless modern scrollbar!)
+        // Scrollable Accordion Area for Per-App Mixer + Output & Input Devices (with thin arrowless modern scrollbar!)
         let footer_h = 34.0;
         let view_rect = RectF::new(x, y, cw, (panel.y + panel.h - footer_h - 10.0 - y).max(60.0));
 
+        let apps_rows_h = (data.app_sessions.len().max(1) as f32 * 48.0 + 8.0) * self.apps_anim;
         let out_rows_h = (data.output_devices.len().max(1) as f32 * 34.0 + 8.0) * self.output_anim;
         let in_rows_h = (data.input_devices.len().max(1) as f32 * 34.0 + 8.0) * self.input_anim;
-        let content_h = 46.0 + out_rows_h + 8.0 + 46.0 + in_rows_h;
+        let content_h = 46.0 + apps_rows_h + 8.0 + 46.0 + out_rows_h + 8.0 + 46.0 + in_rows_h;
         self.max_scroll_y = (content_h - view_rect.h).max(0.0);
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_y);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
         let inner_w = if self.max_scroll_y > 0.5 { view_rect.w - 10.0 } else { view_rect.w };
@@ -790,7 +868,68 @@ impl FlyoutHost {
 
         let mut cy = view_rect.y - self.scroll_y;
 
-        // Output Devices Accordion Header
+        // 1. Per-App Volume Mixer Accordion Header
+        let apps_sub = if data.app_sessions.is_empty() {
+            "Aktif ses akışı yok".to_string()
+        } else {
+            format!("{} aktif uygulama", data.app_sessions.len())
+        };
+        let ahdr = RectF::new(view_rect.x, cy, inner_w, 44.0);
+        let ah = self.push_hit(ahdr, FlyoutAction::ToggleAppsAccordion);
+        draw_glass_card(dc, ahdr, 12.0, pal, self.apps_expanded, ah, op);
+        draw_glyph(dc, gfx, "\u{E9E9}", RectF::new(ahdr.x + 8.0, ahdr.y, 26.0, 44.0), pal.accent.scale_alpha(op), 14.0);
+        draw_text(dc, gfx, "Uygulama Sesleri", RectF::new(ahdr.x + 38.0, ahdr.y + 5.0, ahdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(dc, gfx, &apps_sub, RectF::new(ahdr.x + 38.0, ahdr.y + 22.0, ahdr.w - 68.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
+        draw_glyph(dc, gfx, if self.apps_expanded { "\u{E70E}" } else { "\u{E70D}" }, RectF::new(ahdr.x + ahdr.w - 28.0, ahdr.y, 22.0, 44.0), pal.muted.scale_alpha(op), 10.5);
+        cy += 46.0;
+
+        if self.apps_anim > 0.05 {
+            let clip_r = RectF::new(view_rect.x, cy, inner_w, apps_rows_h);
+            unsafe { dc.PushAxisAlignedClip(&clip_r.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
+            let mut ry = cy + 4.0;
+            let aop = op * self.apps_anim;
+            if data.app_sessions.is_empty() {
+                draw_text(dc, gfx, "Ses çalan uygulama bulunamadı", RectF::new(view_rect.x + 8.0, ry + 6.0, inner_w - 16.0, 26.0), pal.muted.scale_alpha(aop), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
+            } else {
+                for sess in &data.app_sessions {
+                    let row = RectF::new(view_rect.x + 2.0, ry, inner_w - 4.0, 44.0);
+                    fill_rounded_rect(dc, row, 10.0, Rgba::new(1.0, 1.0, 1.0, 0.05 * aop));
+
+                    // App icon / mute button on left
+                    let icon_btn = RectF::new(row.x + 6.0, row.y + 9.0, 26.0, 26.0);
+                    let ib_hov = self.push_hit(icon_btn, FlyoutAction::ToggleAppMute { key: sess.key.clone(), is_sys: sess.is_system_sounds });
+                    if ib_hov {
+                        fill_rounded_rect(dc, icon_btn, 7.0, pal.hover.scale_alpha(aop));
+                    }
+                    if let Some(ref bmp) = sess.icon {
+                        draw_cached_icon_bitmap(surf, bmp, icon_btn.inset(3.0), if sess.is_muted { 0.45 * aop } else { aop });
+                    } else {
+                        let g = if sess.is_muted { "\u{E74F}" } else { "\u{E767}" };
+                        draw_glyph(dc, gfx, g, icon_btn, if sess.is_muted { pal.muted } else { pal.text }.scale_alpha(aop), 13.0);
+                    }
+
+                    // Name + percent
+                    let right_x = row.x + 36.0;
+                    let right_w = row.w - 44.0;
+                    draw_text(dc, gfx, &sess.name, RectF::new(right_x, row.y + 3.0, right_w - 42.0, 16.0), pal.text.scale_alpha(aop), &pal.font_family, 11.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+                    let vtxt = if sess.is_muted { "Sessiz".to_string() } else { format!("{}%", sess.volume_percent) };
+                    draw_text(dc, gfx, &vtxt, RectF::new(right_x + right_w - 42.0, row.y + 3.0, 42.0, 16.0), if sess.is_muted { pal.muted } else { pal.accent }.scale_alpha(aop), &pal.font_family, 10.4, Weight::SemiBold, HAlign::Right, VAlign::Center, false);
+
+                    // Per-app volume slider
+                    let asr = RectF::new(right_x, row.y + 20.0, right_w, 20.0);
+                    let ash = self.push_hit(asr, FlyoutAction::SetAppVolumeSlider { key: sess.key.clone(), is_sys: sess.is_system_sounds, rect: asr });
+                    draw_modern_slider(dc, asr, if sess.is_muted { 0.0 } else { sess.volume_percent as f32 / 100.0 }, pal.accent, ash, aop);
+
+                    ry += 48.0;
+                }
+            }
+            unsafe { dc.PopAxisAlignedClip(); }
+            cy += apps_rows_h;
+        }
+
+        cy += 8.0;
+
+        // 2. Output Devices Accordion Header
         let active_out = data
             .output_devices
             .iter()
@@ -908,7 +1047,7 @@ impl FlyoutHost {
         let conn_card = RectF::new(x, y, cw, 74.0);
         draw_glass_card(&dc, conn_card, 14.0, pal, data.network.is_online, false, op);
         fill_circle(&dc, conn_card.x + 26.0, conn_card.y + 37.0, 16.0, if data.network.is_online { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.14 * op) });
-        draw_glyph(&dc, gfx, data.network.glyph, RectF::new(conn_card.x + 10.0, conn_card.y + 21.0, 32.0, 32.0), Rgba::new(1.0, 1.0, 1.0, op), 15.0);
+        draw_glyph(&dc, gfx, data.network.glyph, RectF::new(conn_card.x + 10.0, conn_card.y + 21.0, 32.0, 32.0), if data.network.is_online { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) }, 15.0);
         let title = if !data.network.is_online {
             "İnternet Bağlantısı Yok".to_string()
         } else if data.network.is_wifi {
@@ -946,7 +1085,7 @@ impl FlyoutHost {
             draw_text(&dc, gfx, &data.radios.wifi_subtitle, RectF::new(wifi_card.x + 44.0, wifi_card.y + 33.0, wifi_card.w - 110.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
             let pill = RectF::new(wifi_card.x + wifi_card.w - 58.0, wifi_card.y + 19.0, 44.0, 24.0);
             fill_rounded_rect(&dc, pill, 12.0, if data.radios.wifi_on { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.16 * op) });
-            fill_circle(&dc, if data.radios.wifi_on { pill.x + pill.w - 12.0 } else { pill.x + 12.0 }, pill.y + 12.0, 8.5, Rgba::new(1.0, 1.0, 1.0, op));
+            fill_circle(&dc, if data.radios.wifi_on { pill.x + pill.w - 12.0 } else { pill.x + 12.0 }, pill.y + 12.0, 8.5, if data.radios.wifi_on { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) });
         } else {
             draw_text(&dc, gfx, "Wi-Fi Aygıtı Bulunamadı", RectF::new(wifi_card.x + 44.0, wifi_card.y + 12.0, wifi_card.w - 54.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
             draw_text(&dc, gfx, "Bu bilgisayarda kablosuz bağdaştırıcı yok (Ethernet aktif)", RectF::new(wifi_card.x + 44.0, wifi_card.y + 32.0, wifi_card.w - 54.0, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
@@ -1041,7 +1180,7 @@ impl FlyoutHost {
             if is_today {
                 fill_rounded_rect(&dc, cell, 8.0, pal.accent.scale_alpha(op));
             }
-            let col = if is_today { Rgba::new(1.0, 1.0, 1.0, op) } else { pal.text.scale_alpha(0.92 * op) };
+            let col = if is_today { pal.on_accent(op) } else { pal.text.scale_alpha(0.92 * op) };
             draw_text(&dc, gfx, &day.to_string(), cell, col, &pal.font_family, 11.5, if is_today { Weight::Bold } else { Weight::Normal }, HAlign::Center, VAlign::Center, false);
         }
         y += 246.0;

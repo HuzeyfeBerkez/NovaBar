@@ -225,6 +225,7 @@ pub struct TaskbarConfig {
     pub hide_on_fullscreen: bool,
     pub enable_game_freeze_mode: bool,
     pub animation_duration_ms: f64,
+    pub enable_motion_blur: bool,
 
     pub show_floating_media_panel: bool,
     pub media_panel_only_when_playing: bool,
@@ -269,6 +270,8 @@ pub struct TaskbarConfig {
     pub hover_scale_animation: bool,
     pub show_dock_tooltips: bool,
     pub enable_window_genie_animation: bool,
+    pub enable_window_previews: bool,
+    pub enable_spotlight: bool,
 
     pub clock_format: String,
     pub show_date: bool,
@@ -310,7 +313,8 @@ impl Default for TaskbarConfig {
             home_indicator_width: 136.0,
             hide_on_fullscreen: true,
             enable_game_freeze_mode: true,
-            animation_duration_ms: 180.0,
+            animation_duration_ms: 230.0,
+            enable_motion_blur: true,
 
             show_floating_media_panel: true,
             media_panel_only_when_playing: false,
@@ -355,6 +359,8 @@ impl Default for TaskbarConfig {
             hover_scale_animation: true,
             show_dock_tooltips: false,
             enable_window_genie_animation: true,
+            enable_window_previews: true,
+            enable_spotlight: true,
 
             clock_format: "HH:mm".to_string(),
             show_date: true,
@@ -397,6 +403,7 @@ impl TaskbarConfig {
 
     pub fn create_default_hotkeys() -> Vec<HotkeyBinding> {
         vec![
+            HotkeyBinding { action: "Spotlight".into(), ctrl: false, alt: true, shift: false, win: true, key: "Space".into(), enabled: true },
             HotkeyBinding { action: "ToggleBar".into(), ctrl: true, alt: true, shift: false, win: false, key: "B".into(), enabled: true },
             HotkeyBinding { action: "OpenSettings".into(), ctrl: true, alt: true, shift: false, win: false, key: "N".into(), enabled: true },
             HotkeyBinding { action: "RestoreWindowsTaskbar".into(), ctrl: true, alt: true, shift: true, win: false, key: "T".into(), enabled: true },
@@ -427,16 +434,16 @@ impl TaskbarConfig {
             "Soft Dark" => {
                 self.backdrop = BackdropStyle::Solid;
                 self.enable_liquid_glass = false;
-                self.glass_sheen_intensity = 0.06;
-                self.background_color_hex = "#16181D".into();
-                self.background_opacity = 0.94;
-                self.border_color_hex = "#2AFFFFFF".into();
+                self.glass_sheen_intensity = 0.0;
+                self.background_color_hex = "#0C0D10".into();
+                self.background_opacity = 0.98;
+                self.border_color_hex = "#1CFFFFFF".into();
                 self.border_thickness = 1.0;
-                self.accent_color_hex = "#8AB4F8".into();
+                self.accent_color_hex = "#E2E7EF".into();
                 self.text_color_hex = "#F2F4F8".into();
-                self.muted_text_color_hex = "#959EAD".into();
-                self.hover_color_hex = "#1CFFFFFF".into();
-                self.active_item_background_hex = "#28FFFFFF".into();
+                self.muted_text_color_hex = "#88909E".into();
+                self.hover_color_hex = "#16FFFFFF".into();
+                self.active_item_background_hex = "#E8262A32".into();
             }
             _ => {
                 self.apply_theme_preset("Liquid Glass");
@@ -457,10 +464,27 @@ impl TaskbarConfig {
         }
         if self.hotkeys.is_empty() {
             self.hotkeys = Self::create_default_hotkeys();
+        } else if let Some(sp) = self.hotkeys.iter_mut().find(|h| h.action == "Spotlight") {
+            // Migrate old Ctrl+Alt+Space binding to conflict-free Win+Alt+Space
+            if sp.ctrl && sp.alt && !sp.win && sp.key.eq_ignore_ascii_case("Space") {
+                sp.ctrl = false;
+                sp.win = true;
+            }
+        } else {
+            self.hotkeys.insert(
+                0,
+                HotkeyBinding { action: "Spotlight".into(), ctrl: false, alt: true, shift: false, win: true, key: "Space".into(), enabled: true },
+            );
         }
         if self.bar_height < 32.0 { self.bar_height = 48.0; }
         if self.icon_size < 14.0 { self.icon_size = 24.0; }
         if self.item_height < 24.0 { self.item_height = 36.0; }
+        // Auto-migrate legacy Soft Dark hex to exact Settings Obsidian Matte palette
+        if self.active_theme_preset.eq_ignore_ascii_case("Soft Dark")
+            && self.background_color_hex.eq_ignore_ascii_case("#16181D")
+        {
+            self.apply_theme_preset("Soft Dark");
+        }
     }
 }
 

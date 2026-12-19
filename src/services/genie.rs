@@ -52,6 +52,7 @@ struct ActiveGenie {
     started_at: Instant,
     sweep_ms: f32,
     fade_ms: f32,
+    enable_motion_blur: bool,
 }
 
 pub struct WindowGenieAnimator {
@@ -291,7 +292,7 @@ impl WindowGenieAnimator {
             )
         };
 
-        let sweep_ms = (cfg.animation_duration_ms as f32 + 35.0).clamp(160.0, 290.0);
+        let sweep_ms = (cfg.animation_duration_ms as f32 + 75.0).clamp(225.0, 365.0);
         let mut active = ActiveGenie {
             hwnd,
             surface,
@@ -307,7 +308,8 @@ impl WindowGenieAnimator {
             target_hwnd,
             started_at: Instant::now(),
             sweep_ms,
-            fade_ms: if is_restore { 50.0 } else { 0.0 },
+            fade_ms: if is_restore { 65.0 } else { 0.0 },
+            enable_motion_blur: cfg.enable_motion_blur,
         };
 
         render_genie_frame(&mut active, gfx, if is_restore { 1.0 } else { 0.0 }, 1.0);
@@ -397,7 +399,14 @@ fn render_genie_frame(a: &mut ActiveGenie, gfx: &GfxContext, progress: f32, over
     let overall_op = ((1.0 - p.powf(2.6)) * overlay_fade).clamp(0.0, 1.0);
     let total_travel = (a.anchor_dip_y - if dock_below { win_y } else { win_y + win_h }).abs().max(1.0);
 
-    a.surface.begin_draw();
+    // Velocity-driven GPU vertical Directional Motion Blur (peaks mid-sweep at p=0.5, 0 at start & handoff!)
+    let blur_sd = if a.enable_motion_blur && overlay_fade > 0.95 {
+        let cubic_vel = 6.0 * p * (1.0 - p); // 0..1.5
+        (cubic_vel * 3.7).min(5.6)
+    } else {
+        0.0
+    };
+    a.surface.begin_draw_blurred(blur_sd, 90.0);
     if overall_op > 0.01 {
         let n = STRIP_COUNT;
         for i in 0..n {

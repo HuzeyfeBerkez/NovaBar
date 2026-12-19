@@ -1,17 +1,23 @@
 use crate::gfx::d2d::GfxContext;
+use crate::gfx::theme::RectF;
 use crate::win32::icons::IconBitmap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    CLSID_D2D1DirectionalBlur, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_DIRECTIONALBLUR_OPTIMIZATION_SPEED, D2D1_DIRECTIONALBLUR_PROP_ANGLE,
+    D2D1_DIRECTIONALBLUR_PROP_BORDER_MODE, D2D1_DIRECTIONALBLUR_PROP_OPTIMIZATION,
+    D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -36,6 +42,11 @@ pub struct DCompSurface {
     pub solid_brush: ID2D1SolidColorBrush,
     /// Per-surface GPU bitmap cache keyed by Arc::as_ptr(IconBitmap) (0 texture uploads during animations!)
     bitmap_cache: RefCell<HashMap<usize, ID2D1Bitmap1>>,
+    /// Lazily allocated offscreen GPU bitmap & DirectionalBlur effect for hardware motion blur (auto-freed when idle!)
+    blur_scratch: RefCell<Option<ID2D1Bitmap1>>,
+    blur_effect: RefCell<Option<ID2D1Effect>>,
+    active_blur: Cell<Option<(f32, f32)>>,
+    last_blur_used: Cell<Option<Instant>>,
 }
 
 impl DCompSurface {
@@ -96,6 +107,10 @@ impl DCompSurface {
                 dpi_scale: dpi_scale.max(1.0),
                 solid_brush,
                 bitmap_cache: RefCell::new(HashMap::new()),
+                blur_scratch: RefCell::new(None),
+                blur_effect: RefCell::new(None),
+                active_blur: Cell::new(None),
+                last_blur_used: Cell::new(None),
             };
             surf.bind_backbuffer()?;
             Ok(surf)
@@ -136,6 +151,9 @@ impl DCompSurface {
         self.width_px = w;
         self.height_px = h;
         self.dpi_scale = scale;
+        // Release old offscreen blur scratch so it matches the new surface dimensions on demand
+        *self.blur_scratch.borrow_mut() = None;
+        self.active_blur.set(None);
         unsafe {
             self.dc.SetTarget(None);
             self.target_bitmap = None;
@@ -164,16 +182,185 @@ impl DCompSurface {
         Some(created)
     }
 
-    pub fn begin_draw(&self) {
+    fn ensure_blur_resources(&self) -> bool {
         unsafe {
+            if self.blur_effect.borrow().is_none() {
+                match self.dc.CreateEffect(&CLSID_D2D1DirectionalBlur) {
+                    Ok(eff) => {
+                        let opt = D2D1_DIRECTIONALBLUR_OPTIMIZATION_SPEED.0;
+                        let bm = D2D1_BORDER_MODE_SOFT.0;
+                        let _ = eff.SetValue(
+                            D2D1_DIRECTIONALBLUR_PROP_OPTIMIZATION.0 as u32,
+                            D2D1_PROPERTY_TYPE_ENUM,
+                            &opt.to_ne_bytes(),
+                        );
+                        let _ = eff.SetValue(
+                            D2D1_DIRECTIONALBLUR_PROP_BORDER_MODE.0 as u32,
+                            D2D1_PROPERTY_TYPE_ENUM,
+                            &bm.to_ne_bytes(),
+                        );
+                        *self.blur_effect.borrow_mut() = Some(eff);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            if self.blur_scratch.borrow().is_none() {
+                let dpi = 96.0 * self.dpi_scale;
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                match self.dc.CreateBitmap(
+                    D2D_SIZE_U { width: self.width_px.max(2), height: self.height_px.max(2) },
+                    None,
+                    0,
+                    &props,
+                ) {
+                    Ok(bmp) => {
+                        *self.blur_scratch.borrow_mut() = Some(bmp);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            self.last_blur_used.set(Some(Instant::now()));
+            true
+        }
+    }
+
+    fn maybe_release_idle_blur(&self) {
+        if let Some(last) = self.last_blur_used.get() {
+            if last.elapsed().as_secs_f32() > 2.0 {
+                *self.blur_scratch.borrow_mut() = None;
+                self.last_blur_used.set(None);
+            }
+        }
+    }
+
+    fn draw_blur_scratch_to_current_target(&self, std_dev: f32, angle_deg: f32) {
+        let scratch = self.blur_scratch.borrow().clone();
+        let effect = self.blur_effect.borrow().clone();
+        if let (Some(bmp), Some(eff)) = (scratch, effect) {
+            unsafe {
+                eff.SetInput(0, &bmp, true);
+                let sd = std_dev.clamp(0.0, 7.0);
+                let ang = angle_deg;
+                let _ = eff.SetValue(
+                    D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &sd.to_ne_bytes(),
+                );
+                let _ = eff.SetValue(
+                    D2D1_DIRECTIONALBLUR_PROP_ANGLE.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &ang.to_ne_bytes(),
+                );
+                if let Ok(out_img) = eff.GetOutput() {
+                    self.dc.DrawImage(
+                        &out_img,
+                        None,
+                        None,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn begin_draw(&self) {
+        self.begin_draw_blurred(0.0, 90.0);
+    }
+
+    /// Starts a Direct2D frame with optional GPU hardware Directional Motion Blur (`CLSID_D2D1DirectionalBlur`).
+    /// When `std_dev <= 0.14`, renders directly to the swapchain backbuffer with ZERO overhead!
+    pub fn begin_draw_blurred(&self, std_dev: f32, angle_deg: f32) {
+        let sd = std_dev.clamp(0.0, 7.0);
+        if sd > 0.14 && self.ensure_blur_resources() {
+            let scratch = self.blur_scratch.borrow().clone();
+            if let Some(bmp) = scratch {
+                self.active_blur.set(Some((sd, angle_deg)));
+                unsafe {
+                    self.dc.SetTarget(&bmp);
+                    self.dc.BeginDraw();
+                    self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                }
+                return;
+            }
+        }
+
+        self.active_blur.set(None);
+        self.maybe_release_idle_blur();
+        unsafe {
+            if let Some(ref target) = self.target_bitmap {
+                self.dc.SetTarget(target);
+            }
             self.dc.BeginDraw();
             self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         }
     }
 
-    pub fn end_draw(&self, gfx: &GfxContext) {
+    /// Begins Pass 1 into the offscreen blur scratch buffer so a specific viewport (e.g. Settings content area)
+    /// can be GPU-motion-blurred while keeping the surrounding chrome (sidebar, header, traffic lights) 100% razor-sharp!
+    pub fn begin_subregion_blur(&self) -> bool {
+        if !self.ensure_blur_resources() {
+            return false;
+        }
+        let scratch = self.blur_scratch.borrow().clone();
+        if let Some(bmp) = scratch {
+            self.active_blur.set(None);
+            unsafe {
+                self.dc.SetTarget(&bmp);
+                self.dc.BeginDraw();
+                self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends Pass 1 on the offscreen scratch buffer and begins Pass 2 directly on the swapchain backbuffer.
+    pub fn finish_subregion_to_backbuffer(&self) {
         unsafe {
             let _ = self.dc.EndDraw(None, None);
+            if let Some(ref target) = self.target_bitmap {
+                self.dc.SetTarget(target);
+            }
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        }
+    }
+
+    /// Composites the Pass 1 offscreen scratch buffer through GPU DirectionalBlur clipped strictly to `clip_rect`.
+    pub fn composite_subregion_blur(&self, clip_rect: RectF, std_dev: f32, angle_deg: f32) {
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&clip_rect.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.draw_blur_scratch_to_current_target(std_dev, angle_deg);
+            self.dc.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn end_draw(&self, gfx: &GfxContext) {
+        unsafe {
+            if let Some((sd, ang)) = self.active_blur.take() {
+                let _ = self.dc.EndDraw(None, None);
+                if let Some(ref target) = self.target_bitmap {
+                    self.dc.SetTarget(target);
+                    self.dc.BeginDraw();
+                    self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                    self.draw_blur_scratch_to_current_target(sd, ang);
+                    let _ = self.dc.EndDraw(None, None);
+                }
+            } else {
+                let _ = self.dc.EndDraw(None, None);
+            }
             let _ = self.swapchain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
             let _ = gfx.dcomp.Commit();
         }
