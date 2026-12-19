@@ -1,5 +1,6 @@
 use crate::config::{self, to_wide, BarWidthMode, TaskbarConfig};
 use crate::gfx::d2d::GfxContext;
+use crate::i18n::t;
 use crate::services::fullscreen::FullscreenService;
 use crate::services::genie::WindowGenieAnimator;
 use crate::services::native_taskbar::NativeTaskbarService;
@@ -1086,16 +1087,21 @@ impl AppController {
         let hit = self.docks[dock_idx].hit_test_px(x_px, y_px);
 
         if button == 2 && hit.is_none() {
+            let tr = self.cfg.is_tr();
             let pt = win32::get_cursor_pos();
             let items = vec![
-                ContextMenuItem::item("NovaBar Ayarları", "\u{E713}", ContextMenuAction::OpenSettings),
+                ContextMenuItem::item(t(tr, "NovaBar Settings", "NovaBar Ayarları"), "\u{E713}", ContextMenuAction::OpenSettings),
                 ContextMenuItem::item(
-                    if self.cfg.auto_hide { "Otomatik Gizlemeyi Kapat" } else { "Otomatik Gizlemeyi Aç" },
+                    if self.cfg.auto_hide {
+                        t(tr, "Disable Auto-Hide", "Otomatik Gizlemeyi Kapat")
+                    } else {
+                        t(tr, "Enable Auto-Hide", "Otomatik Gizlemeyi Aç")
+                    },
                     "\u{E70D}",
                     ContextMenuAction::ToggleAutoHide,
                 ),
                 ContextMenuItem::separator(),
-                ContextMenuItem::danger("NovaBar'dan Çık", "\u{E7E8}", ContextMenuAction::ExitApp),
+                ContextMenuItem::danger(t(tr, "Exit NovaBar", "NovaBar'dan Çık"), "\u{E7E8}", ContextMenuAction::ExitApp),
             ];
             self.context_menu.open(&self.gfx, &self.cfg, pt.x, pt.y, items);
             self.ensure_anim_timer();
@@ -1188,11 +1194,12 @@ impl AppController {
                 } else if button == 1 && self.cfg.middle_click_opens_new_instance {
                     win32::shell_execute(&item.executable_path, &item.arguments, &item.working_directory);
                 } else if button == 2 {
+                    let tr = self.cfg.is_tr();
                     self.flyout.destroy_immediately();
                     let mut menu = Vec::new();
                     if let Some(hwnd) = item.primary_hwnd() {
                         menu.push(ContextMenuItem::item(
-                            "Pencereye Odaklan",
+                            t(tr, "Focus Window", "Pencereye Odaklan"),
                             "\u{E8A7}",
                             ContextMenuAction::LaunchOrFocus {
                                 exe: item.executable_path.clone(),
@@ -1202,7 +1209,7 @@ impl AppController {
                             },
                         ));
                         menu.push(ContextMenuItem::item(
-                            "Yeni Pencere Aç",
+                            t(tr, "Open New Window", "Yeni Pencere Aç"),
                             "\u{E710}",
                             ContextMenuAction::NewWindow {
                                 exe: item.executable_path.clone(),
@@ -1211,18 +1218,27 @@ impl AppController {
                             },
                         ));
                         menu.push(ContextMenuItem::item(
-                            "Simge Durumuna Küçült",
+                            t(tr, "Minimize", "Simge Durumuna Küçült"),
                             "\u{E921}",
                             ContextMenuAction::MinimizeWindow(hwnd.0 as isize),
                         ));
                         menu.push(ContextMenuItem::item(
-                            if win32::is_maximized(hwnd) { "Önceki Boyut" } else { "Ekranı Kapla" },
+                            if win32::is_maximized(hwnd) {
+                                t(tr, "Restore Size", "Önceki Boyut")
+                            } else {
+                                t(tr, "Maximize", "Ekranı Kapla")
+                            },
                             "\u{E922}",
                             ContextMenuAction::MaximizeRestoreWindow(hwnd.0 as isize),
                         ));
                     } else {
+                        let launch_lbl = if tr {
+                            format!("{} Başlat", item.app_name)
+                        } else {
+                            format!("Launch {}", item.app_name)
+                        };
                         menu.push(ContextMenuItem::item(
-                            format!("{} Başlat", item.app_name),
+                            launch_lbl,
                             "\u{E768}",
                             ContextMenuAction::NewWindow {
                                 exe: item.executable_path.clone(),
@@ -1235,7 +1251,11 @@ impl AppController {
                     menu.push(ContextMenuItem::separator());
                     if !item.executable_path.is_empty() {
                         menu.push(ContextMenuItem::item(
-                            if item.is_pinned { "Dock'tan Sabitlemeyi Kaldır" } else { "Dock'a Sabitle" },
+                            if item.is_pinned {
+                                t(tr, "Unpin from Dock", "Dock'tan Sabitlemeyi Kaldır")
+                            } else {
+                                t(tr, "Pin to Dock", "Dock'a Sabitle")
+                            },
                             if item.is_pinned { "\u{E77A}" } else { "\u{E718}" },
                             ContextMenuAction::TogglePin {
                                 key: item.key.clone(),
@@ -1251,7 +1271,7 @@ impl AppController {
                     if let Some(hwnd) = item.primary_hwnd() {
                         menu.push(ContextMenuItem::separator());
                         menu.push(ContextMenuItem::danger(
-                            "Pencereyi Kapat",
+                            t(tr, "Close Window", "Pencereyi Kapat"),
                             "\u{E8BB}",
                             ContextMenuAction::CloseWindow(hwnd.0 as isize),
                         ));
@@ -1545,12 +1565,18 @@ impl AppController {
                         return;
                     }
                 }
+                let tr = self.cfg.is_tr();
+                let open_lbl = if tr {
+                    format!("{} Aç", app.display_name)
+                } else {
+                    format!("Open {}", app.display_name)
+                };
                 let pt = win32::get_cursor_pos();
                 let menu = vec![
-                    ContextMenuItem::item(format!("{} Aç", app.display_name), "\u{E8A7}", ContextMenuAction::TrayActivate(app.pid, app.executable_path.clone())),
-                    ContextMenuItem::item("Dosya Konumunu Aç", "\u{E8B7}", ContextMenuAction::TrayOpenFolder(app.executable_path.clone())),
+                    ContextMenuItem::item(open_lbl, "\u{E8A7}", ContextMenuAction::TrayActivate(app.pid, app.executable_path.clone())),
+                    ContextMenuItem::item(t(tr, "Open File Location", "Dosya Konumunu Aç"), "\u{E8B7}", ContextMenuAction::TrayOpenFolder(app.executable_path.clone())),
                     ContextMenuItem::separator(),
-                    ContextMenuItem::danger("Uygulamayı Sonlandır", "\u{E8BB}", ContextMenuAction::TrayTerminate(app.pid)),
+                    ContextMenuItem::danger(t(tr, "End Task", "Uygulamayı Sonlandır"), "\u{E8BB}", ContextMenuAction::TrayTerminate(app.pid)),
                 ];
                 self.context_menu.open(&self.gfx, &self.cfg, pt.x, pt.y, menu);
                 self.ensure_anim_timer();

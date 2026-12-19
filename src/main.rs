@@ -3,6 +3,7 @@
 
 mod config;
 mod gfx;
+mod i18n;
 mod services;
 mod ui;
 mod win32;

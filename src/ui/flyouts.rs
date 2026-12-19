@@ -6,6 +6,7 @@ use crate::gfx::theme::{
     draw_modern_slider, draw_text, draw_thin_scrollbar, ease_out_quart, fill_circle,
     fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba, ThemePalette,
 };
+use crate::i18n::{month_name, t, weekday_name, weekday_short_headers};
 use crate::services::tray_proxy::BackgroundTrayApp;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
 use crate::win32;
@@ -609,12 +610,13 @@ impl FlyoutHost {
         surf.begin_draw_blurred(blur_sd, 90.0);
         draw_liquid_glass_panel(&surf.dc, panel, radius, &pal, op);
 
+        let tr = cfg.is_tr();
         match kind {
             FlyoutKind::ControlCenter => self.render_control_center(&surf, gfx, cfg, &pal, panel, data, op),
-            FlyoutKind::Volume => self.render_volume(&surf, gfx, &pal, panel, data, op),
-            FlyoutKind::Network => self.render_network(&dc, gfx, &pal, panel, data, op),
-            FlyoutKind::Calendar => self.render_calendar(&dc, gfx, &pal, panel, op),
-            FlyoutKind::Tray => self.render_tray(&surf, gfx, &pal, panel, data, op),
+            FlyoutKind::Volume => self.render_volume(&surf, gfx, &pal, panel, data, tr, op),
+            FlyoutKind::Network => self.render_network(&dc, gfx, &pal, panel, data, tr, op),
+            FlyoutKind::Calendar => self.render_calendar(&dc, gfx, &pal, panel, tr, op),
+            FlyoutKind::Tray => self.render_tray(&surf, gfx, &pal, panel, data, tr, op),
         }
 
         surf.end_draw(gfx);
@@ -641,13 +643,14 @@ impl FlyoutHost {
         data: &FlyoutData,
         op: f32,
     ) {
+        let tr = cfg.is_tr();
         let dc = &surf.dc;
         let x = panel.x + 16.0;
         let cw = panel.w - 32.0;
         let mut y = panel.y + 14.0;
 
         // Header
-        draw_text(&dc, gfx, "Kontrol Merkezi", RectF::new(x, y, cw - 36.0, 26.0), pal.text.scale_alpha(op), &pal.font_family, 14.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Control Center", "Kontrol Merkezi"), RectF::new(x, y, cw - 36.0, 26.0), pal.text.scale_alpha(op), &pal.font_family, 14.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
         let gear_r = RectF::new(x + cw - 28.0, y, 28.0, 26.0);
         let gear_hov = self.push_hit(gear_r, FlyoutAction::OpenNovaSettings);
         if gear_hov {
@@ -656,7 +659,7 @@ impl FlyoutHost {
         draw_glyph(&dc, gfx, "\u{E713}", gear_r, pal.muted.scale_alpha(op), 13.0);
         y += 34.0;
 
-        // 1. Connectivity (Wi-Fi + Bluetooth iOS Pill Cards)
+        // 1. Connectivity (Wi-Fi + Bluetooth Pill Cards)
         if cfg.cc_show_connectivity {
             let half = (cw - 10.0) * 0.5;
             let wifi_r = RectF::new(x, y, half, 68.0);
@@ -667,8 +670,14 @@ impl FlyoutHost {
             draw_glass_card(&dc, wifi_r, 14.0, pal, wifi_active, wifi_hov, op);
             fill_circle(&dc, wifi_r.x + 24.0, wifi_r.y + 34.0, 15.0, if wifi_active { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.14 * op) });
             draw_glyph(&dc, gfx, data.network.glyph, RectF::new(wifi_r.x + 9.0, wifi_r.y + 19.0, 30.0, 30.0), if wifi_active { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) }, 14.0);
-            draw_text(&dc, gfx, if data.radios.has_wifi { "Wi-Fi" } else { "Ağ" }, RectF::new(wifi_r.x + 46.0, wifi_r.y + 15.0, wifi_r.w - 52.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            let wsub = if data.radios.has_wifi { &data.radios.wifi_subtitle } else if data.network.is_online { "Ethernet" } else { "Bağlı değil" };
+            draw_text(&dc, gfx, if data.radios.has_wifi { "Wi-Fi" } else { t(tr, "Network", "Ağ") }, RectF::new(wifi_r.x + 46.0, wifi_r.y + 15.0, wifi_r.w - 52.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            let wsub = if data.radios.has_wifi {
+                if data.radios.wifi_on { t(tr, "On", "Açık") } else { t(tr, "Off", "Kapalı") }
+            } else if data.network.is_online {
+                "Ethernet"
+            } else {
+                t(tr, "Disconnected", "Bağlı değil")
+            };
             draw_text(&dc, gfx, wsub, RectF::new(wifi_r.x + 46.0, wifi_r.y + 35.0, wifi_r.w - 52.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
 
             let bt_hov = self.push_hit(bt_r, FlyoutAction::ToggleBluetooth);
@@ -676,7 +685,14 @@ impl FlyoutHost {
             fill_circle(&dc, bt_r.x + 24.0, bt_r.y + 34.0, 15.0, if data.radios.bluetooth_on { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.14 * op) });
             draw_glyph(&dc, gfx, "\u{E702}", RectF::new(bt_r.x + 9.0, bt_r.y + 19.0, 30.0, 30.0), if data.radios.bluetooth_on { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) }, 14.0);
             draw_text(&dc, gfx, "Bluetooth", RectF::new(bt_r.x + 46.0, bt_r.y + 15.0, bt_r.w - 52.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            draw_text(&dc, gfx, &data.radios.bluetooth_subtitle, RectF::new(bt_r.x + 46.0, bt_r.y + 35.0, bt_r.w - 52.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            let bsub = if !data.radios.has_bluetooth {
+                t(tr, "Not found", "Bulunamadı")
+            } else if data.radios.bluetooth_on {
+                t(tr, "On", "Açık")
+            } else {
+                t(tr, "Off", "Kapalı")
+            };
+            draw_text(&dc, gfx, bsub, RectF::new(bt_r.x + 46.0, bt_r.y + 35.0, bt_r.w - 52.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
             y += 78.0;
         }
 
@@ -689,22 +705,22 @@ impl FlyoutHost {
             let dh = self.push_hit(dark_r, FlyoutAction::ToggleDarkMode);
             draw_glass_card(&dc, dark_r, 13.0, pal, data.is_dark_mode, dh, op);
             draw_glyph(&dc, gfx, "\u{E708}", RectF::new(dark_r.x + 10.0, dark_r.y, 26.0, 54.0), pal.text.scale_alpha(op), 15.0);
-            draw_text(&dc, gfx, "Koyu Tema", RectF::new(dark_r.x + 40.0, dark_r.y + 10.0, dark_r.w - 46.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            draw_text(&dc, gfx, if data.is_dark_mode { "Aktif" } else { "Açık Mod" }, RectF::new(dark_r.x + 40.0, dark_r.y + 28.0, dark_r.w - 46.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "Dark Mode", "Koyu Tema"), RectF::new(dark_r.x + 40.0, dark_r.y + 10.0, dark_r.w - 46.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, if data.is_dark_mode { t(tr, "Active", "Aktif") } else { t(tr, "Light Mode", "Açık Mod") }, RectF::new(dark_r.x + 40.0, dark_r.y + 28.0, dark_r.w - 46.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
 
             let ah = self.push_hit(awake_r, FlyoutAction::ToggleKeepAwake);
             draw_glass_card(&dc, awake_r, 13.0, pal, data.is_keep_awake, ah, op);
             draw_glyph(&dc, gfx, "\u{E706}", RectF::new(awake_r.x + 10.0, awake_r.y, 26.0, 54.0), pal.text.scale_alpha(op), 15.0);
-            draw_text(&dc, gfx, "Uyanık Tut", RectF::new(awake_r.x + 40.0, awake_r.y + 10.0, awake_r.w - 46.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            draw_text(&dc, gfx, if data.is_keep_awake { "Açık" } else { "Kapalı" }, RectF::new(awake_r.x + 40.0, awake_r.y + 28.0, awake_r.w - 46.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "Keep Awake", "Uyanık Tut"), RectF::new(awake_r.x + 40.0, awake_r.y + 10.0, awake_r.w - 46.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, if data.is_keep_awake { t(tr, "On", "Açık") } else { t(tr, "Off", "Kapalı") }, RectF::new(awake_r.x + 40.0, awake_r.y + 28.0, awake_r.w - 46.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
             y += 62.0;
 
             let q_w = (cw - 24.0) / 4.0;
             let quicks = [
-                ("\u{F407}", "Ekran Al", FlyoutAction::TakeScreenshot),
-                ("\u{E72E}", "Kilitle", FlyoutAction::LockPc),
-                ("\u{E9D9}", "Görev Y.", FlyoutAction::OpenTaskManager),
-                ("\u{E7F4}", "Ekran", FlyoutAction::OpenDisplaySettings),
+                ("\u{F407}", t(tr, "Snip", "Ekran Al"), FlyoutAction::TakeScreenshot),
+                ("\u{E72E}", t(tr, "Lock", "Kilitle"), FlyoutAction::LockPc),
+                ("\u{E9D9}", t(tr, "Task Mgr", "Görev Y."), FlyoutAction::OpenTaskManager),
+                ("\u{E7F4}", t(tr, "Display", "Ekran"), FlyoutAction::OpenDisplaySettings),
             ];
             for (i, (glyph, label, act)) in quicks.into_iter().enumerate() {
                 let qr = RectF::new(x + i as f32 * (q_w + 8.0), y, q_w, 58.0);
@@ -720,8 +736,8 @@ impl FlyoutHost {
         if cfg.cc_show_brightness {
             let card = RectF::new(x, y, cw, 58.0);
             draw_glass_card(&dc, card, 14.0, pal, false, false, op);
-            draw_text(&dc, gfx, "Parlaklık", RectF::new(card.x + 14.0, card.y + 6.0, 120.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 11.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            let btxt = if data.brightness_supported { format!("{}%", data.brightness_percent) } else { "DDC/CI yok".into() };
+            draw_text(&dc, gfx, t(tr, "Brightness", "Parlaklık"), RectF::new(card.x + 14.0, card.y + 6.0, 120.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 11.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            let btxt = if data.brightness_supported { format!("{}%", data.brightness_percent) } else { t(tr, "No DDC/CI", "DDC/CI yok").into() };
             draw_text(&dc, gfx, &btxt, RectF::new(card.x + card.w - 94.0, card.y + 6.0, 80.0, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Right, VAlign::Center, false);
             draw_glyph(&dc, gfx, "\u{E706}", RectF::new(card.x + 10.0, card.y + 28.0, 24.0, 22.0), pal.text.scale_alpha(op), 13.5);
             let srect = RectF::new(card.x + 40.0, card.y + 28.0, card.w - 54.0, 22.0);
@@ -734,8 +750,8 @@ impl FlyoutHost {
         if cfg.cc_show_volume {
             let card = RectF::new(x, y, cw, 58.0);
             draw_glass_card(&dc, card, 14.0, pal, false, false, op);
-            draw_text(&dc, gfx, "Ses Düzeyi", RectF::new(card.x + 14.0, card.y + 6.0, 120.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 11.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            let vtxt = if data.is_muted { "Sessiz".into() } else { format!("{}%", data.volume_percent) };
+            draw_text(&dc, gfx, t(tr, "Volume", "Ses Düzeyi"), RectF::new(card.x + 14.0, card.y + 6.0, 120.0, 18.0), pal.text.scale_alpha(op), &pal.font_family, 11.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            let vtxt = if data.is_muted { t(tr, "Muted", "Sessiz").into() } else { format!("{}%", data.volume_percent) };
             draw_text(&dc, gfx, &vtxt, RectF::new(card.x + card.w - 74.0, card.y + 6.0, 60.0, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Right, VAlign::Center, false);
             let mrect = RectF::new(card.x + 8.0, card.y + 26.0, 28.0, 26.0);
             let mh = self.push_hit(mrect, FlyoutAction::ToggleMute);
@@ -764,8 +780,10 @@ impl FlyoutHost {
 
             let tx = art_r.x + art_r.w + 10.0;
             let tw = (prev_r.x - tx - 6.0).max(24.0);
-            draw_text(&dc, gfx, &data.media.title, RectF::new(tx, card.y + 15.0, tw, 22.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            draw_text(&dc, gfx, &data.media.artist, RectF::new(tx, card.y + 37.0, tw, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            let m_title = if data.media.has_media { data.media.title.as_str() } else { t(tr, "No media playing", "Medya çalmıyor") };
+            let m_artist = if data.media.has_media { data.media.artist.as_str() } else { t(tr, "Spotify, YouTube or browser", "Spotify, YouTube veya tarayıcı") };
+            draw_text(&dc, gfx, m_title, RectF::new(tx, card.y + 15.0, tw, 22.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, m_artist, RectF::new(tx, card.y + 37.0, tw, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
 
             for (r, g, act, is_p) in [
                 (prev_r, "\u{E892}", FlyoutAction::MediaPrev, false),
@@ -810,13 +828,14 @@ impl FlyoutHost {
             let f2 = RectF::new(x + half + 8.0, y, half, 32.0);
             let h1 = self.push_hit(f1, FlyoutAction::OpenSoundSettings);
             draw_glass_card(&dc, f1, 10.0, pal, false, h1, op);
-            draw_text(&dc, gfx, "Ses Ayarları", f1, pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "Sound Settings", "Ses Ayarları"), f1, pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
             let h2 = self.push_hit(f2, FlyoutAction::OpenNetworkSettings);
             draw_glass_card(&dc, f2, 10.0, pal, false, h2, op);
-            draw_text(&dc, gfx, "Ağ Ayarları", f2, pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "Network Settings", "Ağ Ayarları"), f2, pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_volume(
         &mut self,
         surf: &DCompSurface,
@@ -824,6 +843,7 @@ impl FlyoutHost {
         pal: &ThemePalette,
         panel: RectF,
         data: &FlyoutData,
+        tr: bool,
         op: f32,
     ) {
         let dc = &surf.dc;
@@ -832,8 +852,8 @@ impl FlyoutHost {
         let mut y = panel.y + 14.0;
 
         // Top Volume Slider Card
-        draw_text(dc, gfx, "Ses Kontrolü", RectF::new(x, y, cw - 70.0, 22.0), pal.text.scale_alpha(op), &pal.font_family, 14.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
-        let pct_txt = if data.is_muted { "Sessiz".into() } else { format!("{}%", data.volume_percent) };
+        draw_text(dc, gfx, t(tr, "Volume Control", "Ses Kontrolü"), RectF::new(x, y, cw - 70.0, 22.0), pal.text.scale_alpha(op), &pal.font_family, 14.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
+        let pct_txt = if data.is_muted { t(tr, "Muted", "Sessiz").into() } else { format!("{}%", data.volume_percent) };
         draw_text(dc, gfx, &pct_txt, RectF::new(x + cw - 70.0, y, 70.0, 22.0), pal.accent.scale_alpha(op), &pal.font_family, 13.5, Weight::Bold, HAlign::Right, VAlign::Center, false);
         y += 30.0;
 
@@ -870,15 +890,17 @@ impl FlyoutHost {
 
         // 1. Per-App Volume Mixer Accordion Header
         let apps_sub = if data.app_sessions.is_empty() {
-            "Aktif ses akışı yok".to_string()
-        } else {
+            t(tr, "No active audio streams", "Aktif ses akışı yok").to_string()
+        } else if tr {
             format!("{} aktif uygulama", data.app_sessions.len())
+        } else {
+            format!("{} active apps", data.app_sessions.len())
         };
         let ahdr = RectF::new(view_rect.x, cy, inner_w, 44.0);
         let ah = self.push_hit(ahdr, FlyoutAction::ToggleAppsAccordion);
         draw_glass_card(dc, ahdr, 12.0, pal, self.apps_expanded, ah, op);
         draw_glyph(dc, gfx, "\u{E9E9}", RectF::new(ahdr.x + 8.0, ahdr.y, 26.0, 44.0), pal.accent.scale_alpha(op), 14.0);
-        draw_text(dc, gfx, "Uygulama Sesleri", RectF::new(ahdr.x + 38.0, ahdr.y + 5.0, ahdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(dc, gfx, t(tr, "App Volumes", "Uygulama Sesleri"), RectF::new(ahdr.x + 38.0, ahdr.y + 5.0, ahdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
         draw_text(dc, gfx, &apps_sub, RectF::new(ahdr.x + 38.0, ahdr.y + 22.0, ahdr.w - 68.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
         draw_glyph(dc, gfx, if self.apps_expanded { "\u{E70E}" } else { "\u{E70D}" }, RectF::new(ahdr.x + ahdr.w - 28.0, ahdr.y, 22.0, 44.0), pal.muted.scale_alpha(op), 10.5);
         cy += 46.0;
@@ -889,7 +911,7 @@ impl FlyoutHost {
             let mut ry = cy + 4.0;
             let aop = op * self.apps_anim;
             if data.app_sessions.is_empty() {
-                draw_text(dc, gfx, "Ses çalan uygulama bulunamadı", RectF::new(view_rect.x + 8.0, ry + 6.0, inner_w - 16.0, 26.0), pal.muted.scale_alpha(aop), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
+                draw_text(dc, gfx, t(tr, "No apps currently playing audio", "Ses çalan uygulama bulunamadı"), RectF::new(view_rect.x + 8.0, ry + 6.0, inner_w - 16.0, 26.0), pal.muted.scale_alpha(aop), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
             } else {
                 for sess in &data.app_sessions {
                     let row = RectF::new(view_rect.x + 2.0, ry, inner_w - 4.0, 44.0);
@@ -911,8 +933,9 @@ impl FlyoutHost {
                     // Name + percent
                     let right_x = row.x + 36.0;
                     let right_w = row.w - 44.0;
-                    draw_text(dc, gfx, &sess.name, RectF::new(right_x, row.y + 3.0, right_w - 42.0, 16.0), pal.text.scale_alpha(aop), &pal.font_family, 11.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                    let vtxt = if sess.is_muted { "Sessiz".to_string() } else { format!("{}%", sess.volume_percent) };
+                    let sname = if sess.is_system_sounds { t(tr, "System Sounds", "Sistem Sesleri") } else { sess.name.as_str() };
+                    draw_text(dc, gfx, sname, RectF::new(right_x, row.y + 3.0, right_w - 42.0, 16.0), pal.text.scale_alpha(aop), &pal.font_family, 11.2, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+                    let vtxt = if sess.is_muted { t(tr, "Muted", "Sessiz").to_string() } else { format!("{}%", sess.volume_percent) };
                     draw_text(dc, gfx, &vtxt, RectF::new(right_x + right_w - 42.0, row.y + 3.0, 42.0, 16.0), if sess.is_muted { pal.muted } else { pal.accent }.scale_alpha(aop), &pal.font_family, 10.4, Weight::SemiBold, HAlign::Right, VAlign::Center, false);
 
                     // Per-app volume slider
@@ -935,12 +958,12 @@ impl FlyoutHost {
             .iter()
             .find(|d| d.is_default)
             .map(|d| d.name.as_str())
-            .unwrap_or("Varsayılan çıkış");
+            .unwrap_or(t(tr, "Default output", "Varsayılan çıkış"));
         let ohdr = RectF::new(view_rect.x, cy, inner_w, 44.0);
         let oh = self.push_hit(ohdr, FlyoutAction::ToggleOutputAccordion);
         draw_glass_card(&dc, ohdr, 12.0, pal, self.output_expanded, oh, op);
         draw_glyph(&dc, gfx, "\u{E7F5}", RectF::new(ohdr.x + 8.0, ohdr.y, 26.0, 44.0), pal.accent.scale_alpha(op), 14.0);
-        draw_text(&dc, gfx, "Çıkış Cihazı", RectF::new(ohdr.x + 38.0, ohdr.y + 5.0, ohdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Output Device", "Çıkış Cihazı"), RectF::new(ohdr.x + 38.0, ohdr.y + 5.0, ohdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
         draw_text(&dc, gfx, active_out, RectF::new(ohdr.x + 38.0, ohdr.y + 22.0, ohdr.w - 68.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
         draw_glyph(&dc, gfx, if self.output_expanded { "\u{E70E}" } else { "\u{E70D}" }, RectF::new(ohdr.x + ohdr.w - 28.0, ohdr.y, 22.0, 44.0), pal.muted.scale_alpha(op), 10.5);
         cy += 46.0;
@@ -975,12 +998,12 @@ impl FlyoutHost {
             .iter()
             .find(|d| d.is_default)
             .map(|d| d.name.as_str())
-            .unwrap_or("Varsayılan mikrofon");
+            .unwrap_or(t(tr, "Default microphone", "Varsayılan mikrofon"));
         let ihdr = RectF::new(view_rect.x, cy, inner_w, 44.0);
         let ih = self.push_hit(ihdr, FlyoutAction::ToggleInputAccordion);
         draw_glass_card(&dc, ihdr, 12.0, pal, self.input_expanded, ih, op);
         draw_glyph(&dc, gfx, "\u{E720}", RectF::new(ihdr.x + 8.0, ihdr.y, 26.0, 44.0), pal.accent.scale_alpha(op), 14.0);
-        draw_text(&dc, gfx, "Giriş Cihazı", RectF::new(ihdr.x + 38.0, ihdr.y + 5.0, ihdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Input Device", "Giriş Cihazı"), RectF::new(ihdr.x + 38.0, ihdr.y + 5.0, ihdr.w - 68.0, 17.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
         draw_text(&dc, gfx, active_in, RectF::new(ihdr.x + 38.0, ihdr.y + 22.0, ihdr.w - 68.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
         draw_glyph(&dc, gfx, if self.input_expanded { "\u{E70E}" } else { "\u{E70D}" }, RectF::new(ihdr.x + ihdr.w - 28.0, ihdr.y, 22.0, 44.0), pal.muted.scale_alpha(op), 10.5);
         cy += 46.0;
@@ -1024,9 +1047,10 @@ impl FlyoutHost {
         let fbtn = RectF::new(x, panel.y + panel.h - 38.0, cw, 28.0);
         let fh = self.push_hit(fbtn, FlyoutAction::OpenSoundSettings);
         draw_glass_card(&dc, fbtn, 9.0, pal, false, fh, op);
-        draw_text(&dc, gfx, "Windows Ses Ayarları", fbtn, pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Windows Sound Settings", "Windows Ses Ayarları"), fbtn, pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_network(
         &mut self,
         dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
@@ -1034,13 +1058,14 @@ impl FlyoutHost {
         pal: &ThemePalette,
         panel: RectF,
         data: &FlyoutData,
+        tr: bool,
         op: f32,
     ) {
         let x = panel.x + 16.0;
         let cw = panel.w - 32.0;
         let mut y = panel.y + 14.0;
 
-        draw_text(&dc, gfx, "Wi-Fi ve Ağ", RectF::new(x, y, cw, 24.0), pal.text.scale_alpha(op), &pal.font_family, 14.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Wi-Fi & Network", "Wi-Fi ve Ağ"), RectF::new(x, y, cw, 24.0), pal.text.scale_alpha(op), &pal.font_family, 14.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
         y += 32.0;
 
         // Active Connection Card (explicitly states Ethernet if connected via Ethernet!)
@@ -1049,11 +1074,13 @@ impl FlyoutHost {
         fill_circle(&dc, conn_card.x + 26.0, conn_card.y + 37.0, 16.0, if data.network.is_online { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.14 * op) });
         draw_glyph(&dc, gfx, data.network.glyph, RectF::new(conn_card.x + 10.0, conn_card.y + 21.0, 32.0, 32.0), if data.network.is_online { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) }, 15.0);
         let title = if !data.network.is_online {
-            "İnternet Bağlantısı Yok".to_string()
+            t(tr, "No Internet Connection", "İnternet Bağlantısı Yok").to_string()
         } else if data.network.is_wifi {
-            format!("Wi-Fi Bağlı ({})", data.network.adapter_name)
-        } else {
+            if tr { format!("Wi-Fi Bağlı ({})", data.network.adapter_name) } else { format!("Connected via Wi-Fi ({})", data.network.adapter_name) }
+        } else if tr {
             format!("Ethernet ile Bağlı ({})", data.network.adapter_name)
+        } else {
+            format!("Connected via Ethernet ({})", data.network.adapter_name)
         };
         draw_text(&dc, gfx, &title, RectF::new(conn_card.x + 52.0, conn_card.y + 14.0, conn_card.w - 62.0, 20.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
         let detail = if data.network.is_online {
@@ -1062,7 +1089,7 @@ impl FlyoutHost {
             } else if data.network.link_speed_mbps > 0 {
                 format!("{} Mbps", data.network.link_speed_mbps)
             } else {
-                "Aktif".into()
+                t(tr, "Active", "Aktif").into()
             };
             if !data.network.ip_address.is_empty() {
                 format!("IP: {}  •  {}", data.network.ip_address, spd)
@@ -1070,7 +1097,7 @@ impl FlyoutHost {
                 spd
             }
         } else {
-            "Ağ kablosu veya Wi-Fi bağlantısı bekleniyor".into()
+            t(tr, "Waiting for Ethernet or Wi-Fi connection", "Ağ kablosu veya Wi-Fi bağlantısı bekleniyor").into()
         };
         draw_text(&dc, gfx, &detail, RectF::new(conn_card.x + 52.0, conn_card.y + 38.0, conn_card.w - 62.0, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
         y += 84.0;
@@ -1081,14 +1108,15 @@ impl FlyoutHost {
         draw_glass_card(&dc, wifi_card, 13.0, pal, data.radios.has_wifi && data.radios.wifi_on, wh, op);
         draw_glyph(&dc, gfx, "\u{E701}", RectF::new(wifi_card.x + 12.0, wifi_card.y, 26.0, 62.0), pal.text.scale_alpha(op), 15.0);
         if data.radios.has_wifi {
-            draw_text(&dc, gfx, "Wi-Fi Radyosu", RectF::new(wifi_card.x + 44.0, wifi_card.y + 12.0, wifi_card.w - 110.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            draw_text(&dc, gfx, &data.radios.wifi_subtitle, RectF::new(wifi_card.x + 44.0, wifi_card.y + 33.0, wifi_card.w - 110.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "Wi-Fi Radio", "Wi-Fi Radyosu"), RectF::new(wifi_card.x + 44.0, wifi_card.y + 12.0, wifi_card.w - 110.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            let wsub = if data.radios.wifi_on { t(tr, "On", "Açık") } else { t(tr, "Off", "Kapalı") };
+            draw_text(&dc, gfx, wsub, RectF::new(wifi_card.x + 44.0, wifi_card.y + 33.0, wifi_card.w - 110.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Left, VAlign::Center, false);
             let pill = RectF::new(wifi_card.x + wifi_card.w - 58.0, wifi_card.y + 19.0, 44.0, 24.0);
             fill_rounded_rect(&dc, pill, 12.0, if data.radios.wifi_on { pal.accent.scale_alpha(op) } else { Rgba::new(1.0, 1.0, 1.0, 0.16 * op) });
             fill_circle(&dc, if data.radios.wifi_on { pill.x + pill.w - 12.0 } else { pill.x + 12.0 }, pill.y + 12.0, 8.5, if data.radios.wifi_on { pal.on_accent(op) } else { Rgba::new(1.0, 1.0, 1.0, op) });
         } else {
-            draw_text(&dc, gfx, "Wi-Fi Aygıtı Bulunamadı", RectF::new(wifi_card.x + 44.0, wifi_card.y + 12.0, wifi_card.w - 54.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-            draw_text(&dc, gfx, "Bu bilgisayarda kablosuz bağdaştırıcı yok (Ethernet aktif)", RectF::new(wifi_card.x + 44.0, wifi_card.y + 32.0, wifi_card.w - 54.0, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "No Wi-Fi Adapter Found", "Wi-Fi Aygıtı Bulunamadı"), RectF::new(wifi_card.x + 44.0, wifi_card.y + 12.0, wifi_card.w - 54.0, 19.0), pal.text.scale_alpha(op), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "No wireless adapter on this PC (Ethernet active)", "Bu bilgisayarda kablosuz bağdaştırıcı yok (Ethernet aktif)"), RectF::new(wifi_card.x + 44.0, wifi_card.y + 32.0, wifi_card.w - 54.0, 18.0), pal.muted.scale_alpha(op), &pal.font_family, 10.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
         }
         y += 74.0;
 
@@ -1096,15 +1124,17 @@ impl FlyoutHost {
         let btn = RectF::new(x, y, cw, 32.0);
         let bh = self.push_hit(btn, FlyoutAction::OpenNetworkSettings);
         draw_glass_card(&dc, btn, 10.0, pal, false, bh, op);
-        draw_text(&dc, gfx, "Windows Ağ ve İnternet Ayarları", btn, pal.muted.scale_alpha(op), &pal.font_family, 11.5, Weight::Normal, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Windows Network & Internet Settings", "Windows Ağ ve İnternet Ayarları"), btn, pal.muted.scale_alpha(op), &pal.font_family, 11.5, Weight::Normal, HAlign::Center, VAlign::Center, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_calendar(
         &mut self,
         dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
         gfx: &GfxContext,
         pal: &ThemePalette,
         panel: RectF,
+        tr: bool,
         op: f32,
     ) {
         let now = win32::local_now();
@@ -1112,7 +1142,7 @@ impl FlyoutHost {
         let cw = panel.w - 32.0;
         let mut y = panel.y + 14.0;
 
-        // Live Digital Clock + Turkish Full Date + Week/Day Badge
+        // Live Digital Clock + Localized Full Date + Week/Day Badge
         let clock_str = format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second);
         draw_text(&dc, gfx, &clock_str, RectF::new(x, y, 180.0, 38.0), pal.text.scale_alpha(op), &pal.font_family, 30.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
 
@@ -1120,16 +1150,19 @@ impl FlyoutHost {
         let doy = win32::day_of_year(now.year, now.month, now.day);
         let badge = RectF::new(x + cw - 118.0, y + 6.0, 118.0, 24.0);
         fill_rounded_rect(&dc, badge, 12.0, pal.accent.with_alpha(0.35 * op));
-        draw_text(&dc, gfx, &format!("Hafta {} • Gün {}", week, doy), badge, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        let badge_txt = if tr {
+            format!("Hafta {} • Gün {}", week, doy)
+        } else {
+            format!("Week {} • Day {}", week, doy)
+        };
+        draw_text(&dc, gfx, &badge_txt, badge, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
         y += 38.0;
 
-        let full_date = format!(
-            "{} {} {}, {}",
-            now.day,
-            tr_month_name(now.month),
-            now.year,
-            tr_weekday_name(now.weekday_mon0)
-        );
+        let full_date = if tr {
+            format!("{} {} {}, {}", now.day, month_name(true, now.month), now.year, weekday_name(true, now.weekday_mon0))
+        } else {
+            format!("{}, {} {}, {}", weekday_name(false, now.weekday_mon0), month_name(false, now.month), now.day, now.year)
+        };
         draw_text(&dc, gfx, &full_date, RectF::new(x, y, cw, 20.0), pal.muted.scale_alpha(op), &pal.font_family, 12.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
         y += 28.0;
 
@@ -1149,15 +1182,15 @@ impl FlyoutHost {
 
         let th = self.push_hit(today_r, FlyoutAction::CalToday);
         if th { fill_rounded_rect(&dc, today_r, 8.0, pal.hover.scale_alpha(op)); }
-        draw_text(&dc, gfx, &format!("{} {}", tr_month_name(self.cal_month), self.cal_year), today_r, pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, &format!("{} {}", month_name(tr, self.cal_month), self.cal_year), today_r, pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
 
         let nh = self.push_hit(next_r, FlyoutAction::CalNextMonth);
         if nh { fill_rounded_rect(&dc, next_r, 8.0, pal.hover.scale_alpha(op)); }
         draw_glyph(&dc, gfx, "\u{E76C}", next_r, pal.text.scale_alpha(op), 11.0);
 
-        // Weekday headers (Pzt..Paz)
+        // Weekday headers
         let col_w = (cal_card.w - 20.0) / 7.0;
-        let days_hdr = ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"];
+        let days_hdr = weekday_short_headers(tr);
         for (i, d) in days_hdr.iter().enumerate() {
             draw_text(&dc, gfx, d, RectF::new(cal_card.x + 10.0 + i as f32 * col_w, nav_y + 30.0, col_w, 20.0), pal.muted.scale_alpha(0.85 * op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
         }
@@ -1195,10 +1228,10 @@ impl FlyoutHost {
         let t2 = RectF::new(t1.x + tab_w + 8.0, tcard.y + 8.0, tab_w, 24.0);
         let h1 = self.push_hit(t1, FlyoutAction::TimerModePomodoro);
         draw_glass_card(&dc, t1, 8.0, pal, !self.is_stopwatch, h1, op);
-        draw_text(&dc, gfx, "Odak (Pomodoro)", t1, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Focus (Pomodoro)", "Odak (Pomodoro)"), t1, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
         let h2 = self.push_hit(t2, FlyoutAction::TimerModeStopwatch);
         draw_glass_card(&dc, t2, 8.0, pal, self.is_stopwatch, h2, op);
-        draw_text(&dc, gfx, "Kronometre", t2, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Stopwatch", "Kronometre"), t2, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
 
         // Timer readout
         let display_secs = if self.is_stopwatch {
@@ -1215,12 +1248,12 @@ impl FlyoutHost {
         let reset_r = RectF::new(tcard.x + tcard.w - 60.0, tcard.y + 42.0, 50.0, 28.0);
         let sh = self.push_hit(start_r, FlyoutAction::TimerStartStop);
         draw_glass_card(&dc, start_r, 9.0, pal, self.timer_running, sh, op);
-        draw_text(&dc, gfx, if self.timer_running { "Duraklat" } else { "Başlat" }, start_r, pal.text.scale_alpha(op), &pal.font_family, 11.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, if self.timer_running { t(tr, "Pause", "Duraklat") } else { t(tr, "Start", "Başlat") }, start_r, pal.text.scale_alpha(op), &pal.font_family, 11.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
         let rh = self.push_hit(reset_r, FlyoutAction::TimerReset);
         draw_glass_card(&dc, reset_r, 9.0, pal, false, rh, op);
-        draw_text(&dc, gfx, "Sıfırla", reset_r, pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Reset", "Sıfırla"), reset_r, pal.muted.scale_alpha(op), &pal.font_family, 10.5, Weight::Normal, HAlign::Center, VAlign::Center, false);
 
-        // 5 / 15 / 25 dk preset chips when in Pomodoro mode
+        // 5 / 15 / 25 min preset chips when in Pomodoro mode
         if !self.is_stopwatch {
             let presets = [5, 15, 25];
             let pw = (tcard.w - 36.0) / 3.0;
@@ -1229,11 +1262,13 @@ impl FlyoutHost {
                 let active = self.pomodoro_target_secs == mins * 60;
                 let ph = self.push_hit(pr, FlyoutAction::TimerPresetMinutes(mins));
                 draw_glass_card(&dc, pr, 8.0, pal, active, ph, op);
-                draw_text(&dc, gfx, &format!("{} dk", mins), pr, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+                let unit = t(tr, "min", "dk");
+                draw_text(&dc, gfx, &format!("{} {}", mins, unit), pr, pal.text.scale_alpha(op), &pal.font_family, 10.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tray(
         &mut self,
         surf: &DCompSurface,
@@ -1241,6 +1276,7 @@ impl FlyoutHost {
         pal: &ThemePalette,
         panel: RectF,
         data: &FlyoutData,
+        tr: bool,
         op: f32,
     ) {
         let dc = &surf.dc;
@@ -1248,10 +1284,10 @@ impl FlyoutHost {
         let cw = panel.w - 28.0;
         let y = panel.y + 12.0;
 
-        draw_text(&dc, gfx, "Arka Plan Uygulamaları", RectF::new(x, y, cw, 22.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(&dc, gfx, t(tr, "Background Apps", "Arka Plan Uygulamaları"), RectF::new(x, y, cw, 22.0), pal.text.scale_alpha(op), &pal.font_family, 12.5, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
 
         if data.tray_apps.is_empty() {
-            draw_text(&dc, gfx, "Arka planda çalışan uygulama yok", RectF::new(x, y + 32.0, cw, 30.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
+            draw_text(&dc, gfx, t(tr, "No background apps running", "Arka planda çalışan uygulama yok"), RectF::new(x, y + 32.0, cw, 30.0), pal.muted.scale_alpha(op), &pal.font_family, 11.0, Weight::Normal, HAlign::Center, VAlign::Center, false);
             return;
         }
 
@@ -1282,37 +1318,6 @@ impl FlyoutHost {
             }
             draw_text(&dc, gfx, &app.display_name, RectF::new(cell.x + 2.0, cell.y + 32.0, cell.w - 4.0, 16.0), pal.muted.scale_alpha(op), &pal.font_family, 9.2, Weight::Normal, HAlign::Center, VAlign::Center, false);
         }
-    }
-}
-
-fn tr_month_name(m: u32) -> &'static str {
-    match m {
-        1 => "Ocak",
-        2 => "Şubat",
-        3 => "Mart",
-        4 => "Nisan",
-        5 => "Mayıs",
-        6 => "Haziran",
-        7 => "Temmuz",
-        8 => "Ağustos",
-        9 => "Eylül",
-        10 => "Ekim",
-        11 => "Kasım",
-        12 => "Aralık",
-        _ => "",
-    }
-}
-
-fn tr_weekday_name(mon0: u32) -> &'static str {
-    match mon0 {
-        0 => "Pazartesi",
-        1 => "Salı",
-        2 => "Çarşamba",
-        3 => "Perşembe",
-        4 => "Cuma",
-        5 => "Cumartesi",
-        6 => "Pazar",
-        _ => "",
     }
 }
 

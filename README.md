@@ -1,4 +1,4 @@
-# NovaBar (v2.4)
+# NovaBar (v2.5)
 
 Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition** ile geliştirilmiş, ultra hafif (**~14 MB RAM**, **~%0.03 boşta CPU**, **~1 MB tek parça `.exe`**, sıfır .NET bağımlılığı), 120 FPS akıcı animasyonlu ve GPU hareket bulanıklığına sahip **Liquid Glass & Soft Dark Dock + Kontrol Merkezi** uygulaması.
 
@@ -7,7 +7,7 @@ Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition
 ## İndirme ve Kurulum (PowerShell veya .NET Gerekmez)
 
 1. **[GitHub Releases sayfasına](https://github.com/HuzeyfeBerkez/NovaBar/releases/latest)** gidin.
-2. **`NovaBar-v2.4.0-win-x64.exe`** dosyasını indirin *(sadece **~1 MB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
+2. **`NovaBar-v2.5.0-win-x64.exe`** dosyasını indirin *(sadece **~1 MB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
 3. İndirdiğiniz dosyaya **sağ tıklayıp → "Yönetici olarak çalıştır"** seçeneğini seçin.
    - *Neden yönetici olarak?* Yönetici izinli çalışan oyun ve uygulamalarda pencere küçültme/odaklama, tam ekran algılama ve arka plan tepsi menülerinin eksiksiz çalışması için önerilir.
 4. **Windows SmartScreen uyarısı çıkarsa:**
@@ -19,6 +19,7 @@ Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition
 ## Öne Çıkan Özellikler
 
 - **Liquid Glass & Soft Dark Dock:** Çoklu monitör desteği, cam yansıma veya siyah–kömür gri mat gradyan tema, sürükle-bırak simge sıralama ve GPU hareket bulanıklığı (Motion Blur).
+- **İngilizce & Türkçe Dil Desteği:** İlk kurulumda İngilizce başlar; Ayarlar → Genel üzerinden tek tıkla anında Türkçe veya İngilizce arasında geçiş yapılabilir.
 - **Alt Çizgi ile Otomatik Gizleme:** Dock gizlendiğinde ekranın alt ortasında ince bir çizgi kalır; fare yalnızca o çizgiye geldiğinde açılır.
 - **Canlı Pencere Önizleme:** Dock'taki açık bir uygulamanın üzerine gelince DWM üzerinden gerçek zamanlı canlı pencere önizleme kartı açılır.
 - **Yüzen Sağ Medya Paneli:** Albüm kapağından otomatik renk çeken arka plan ışıltısı, minimal canlı ekolayzer ve şarkı ilerleme çubuğu (WinRT SMTC).

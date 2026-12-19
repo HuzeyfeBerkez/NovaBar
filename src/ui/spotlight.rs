@@ -5,6 +5,7 @@ use crate::gfx::theme::{
     draw_cached_icon_bitmap, draw_glyph, draw_liquid_glass_panel, draw_text, ease_out_quart,
     fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba, ThemePalette,
 };
+use crate::i18n::t;
 use crate::services::window_tracker::TaskbarItem;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
 use crate::win32;
@@ -146,8 +147,8 @@ impl SpotlightHost {
         self.sel_visual_y = 0.0;
         self.sel_vel_y = 0.0;
         self.hover_idx = None;
-        self.indexed = build_lightweight_app_index(dock_items);
-        self.rebuild_results();
+        self.indexed = build_lightweight_app_index(dock_items, cfg.is_tr());
+        self.rebuild_results(cfg.is_tr());
 
         let (x_px, y_px, w_px, h_px) = self.compute_window_rect_px(cfg);
         self.win_rect_px = (x_px, y_px, w_px, h_px);
@@ -369,7 +370,7 @@ impl SpotlightHost {
     }
 
     fn on_query_changed(&mut self, gfx: &GfxContext, cfg: &TaskbarConfig) {
-        self.rebuild_results();
+        self.rebuild_results(cfg.is_tr());
         self.selected_idx = 0;
         self.sel_visual_y = 0.0;
         self.sel_vel_y = 0.0;
@@ -378,7 +379,7 @@ impl SpotlightHost {
         self.render(gfx, cfg);
     }
 
-    fn rebuild_results(&mut self) {
+    fn rebuild_results(&mut self, tr: bool) {
         self.results.clear();
         let q = self.query.trim();
         let ql = q.to_lowercase();
@@ -387,30 +388,35 @@ impl SpotlightHost {
         if !q.is_empty() {
             if let Some(val) = eval_math_expr(q) {
                 let formatted = format_math_result(val);
+                let sub = if tr {
+                    format!("{}  •  Enter ile panoya kopyala", q)
+                } else {
+                    format!("{}  •  Press Enter to copy", q)
+                };
                 self.results.push(SpotlightResult {
                     title: format!("= {}", formatted),
-                    subtitle: format!("{}  •  Enter ile panoya kopyala", q),
+                    subtitle: sub,
                     glyph: "\u{E8EF}",
                     icon: None,
                     action: SpotlightAction::CopyText(formatted),
-                    badge: "Hesap",
+                    badge: t(tr, "Calc", "Hesap"),
                 });
             }
         }
 
-        // 2. Quick System Commands
+        // 2. Quick System Commands (matches both English & Turkish keywords in either UI language!)
         let sys_cmds: &[(&str, &str, &str, &'static str, SpotlightAction)] = &[
-            ("Bluetooth Aç / Kapat", "Kablosuz Bluetooth radyosunu değiştir", "bluetooth bt kulaklik", "\u{E702}", SpotlightAction::ToggleBluetooth),
-            ("Wi-Fi Aç / Kapat", "Kablosuz ağı aç veya kapat", "wifi wi-fi ag kablosuz", "\u{E701}", SpotlightAction::ToggleWifi),
-            ("Koyu / Açık Tema", "Windows görünüm temasını değiştir", "koyu acik dark theme tema", "\u{E708}", SpotlightAction::ToggleDarkMode),
-            ("Ekran Görüntüsü Al", "Ekran alıntısı aracını başlat", "ekran goruntu ss screenshot", "\u{E722}", SpotlightAction::TakeScreenshot),
-            ("Bilgisayarı Kilitle", "Oturumu hemen kilitle", "kilitle lock kilit", "\u{E72E}", SpotlightAction::LockPc),
-            ("Uyku Modu", "Bilgisayarı uykuya al", "uyku sleep", "\u{E708}", SpotlightAction::SleepPc),
-            ("Bilgisayarı Kapat", "Sistemi güvenli şekilde kapat", "kapat shutdown bilgisayari bilgisayarı", "\u{E7E8}", SpotlightAction::ShutdownPc),
-            ("Yeniden Başlat", "Bilgisayarı yeniden başlat", "yeniden baslat başlat restart reboot", "\u{E777}", SpotlightAction::RestartPc),
-            ("Görev Yöneticisi", "Task Manager'ı aç", "gorev görev task manager", "\u{E9D9}", SpotlightAction::OpenTaskManager),
-            ("NovaBar Ayarları", "NovaBar dock ve tema ayarları", "ayar novabar settings", "\u{E713}", SpotlightAction::OpenNovaSettings),
-            ("Windows Ses Ayarları", "Sistem ses ayarlarını aç", "ses sound audio", "\u{E767}", SpotlightAction::OpenSoundSettings),
+            (t(tr, "Toggle Bluetooth", "Bluetooth Aç / Kapat"), t(tr, "Turn wireless Bluetooth radio on or off", "Kablosuz Bluetooth radyosunu değiştir"), "bluetooth bt kulaklik", "\u{E702}", SpotlightAction::ToggleBluetooth),
+            (t(tr, "Toggle Wi-Fi", "Wi-Fi Aç / Kapat"), t(tr, "Turn wireless network on or off", "Kablosuz ağı aç veya kapat"), "wifi wi-fi ag kablosuz wireless", "\u{E701}", SpotlightAction::ToggleWifi),
+            (t(tr, "Toggle Dark / Light Mode", "Koyu / Açık Tema"), t(tr, "Switch Windows appearance theme", "Windows görünüm temasını değiştir"), "koyu acik dark light theme tema", "\u{E708}", SpotlightAction::ToggleDarkMode),
+            (t(tr, "Take Screenshot", "Ekran Görüntüsü Al"), t(tr, "Launch Windows snipping overlay", "Ekran alıntısı aracını başlat"), "ekran goruntu ss screenshot snip", "\u{E722}", SpotlightAction::TakeScreenshot),
+            (t(tr, "Lock PC", "Bilgisayarı Kilitle"), t(tr, "Lock Windows session immediately", "Oturumu hemen kilitle"), "kilitle lock kilit", "\u{E72E}", SpotlightAction::LockPc),
+            (t(tr, "Sleep", "Uyku Modu"), t(tr, "Put PC into sleep mode", "Bilgisayarı uykuya al"), "uyku sleep suspend", "\u{E708}", SpotlightAction::SleepPc),
+            (t(tr, "Shut Down PC", "Bilgisayarı Kapat"), t(tr, "Safely shut down the computer", "Sistemi güvenli şekilde kapat"), "kapat shutdown poweroff bilgisayari bilgisayarı", "\u{E7E8}", SpotlightAction::ShutdownPc),
+            (t(tr, "Restart PC", "Yeniden Başlat"), t(tr, "Restart Windows", "Bilgisayarı yeniden başlat"), "yeniden baslat başlat restart reboot", "\u{E777}", SpotlightAction::RestartPc),
+            (t(tr, "Task Manager", "Görev Yöneticisi"), t(tr, "Open Windows Task Manager", "Task Manager'ı aç"), "gorev görev task manager", "\u{E9D9}", SpotlightAction::OpenTaskManager),
+            (t(tr, "NovaBar Settings", "NovaBar Ayarları"), t(tr, "Open NovaBar preferences", "NovaBar dock ve tema ayarları"), "ayar novabar settings preferences", "\u{E713}", SpotlightAction::OpenNovaSettings),
+            (t(tr, "Windows Sound Settings", "Windows Ses Ayarları"), t(tr, "Open system sound settings", "Sistem ses ayarlarını aç"), "ses sound audio", "\u{E767}", SpotlightAction::OpenSoundSettings),
         ];
 
         let mut scored: Vec<(i32, SpotlightResult)> = Vec::new();
@@ -427,7 +433,7 @@ impl SpotlightHost {
                             glyph,
                             icon: None,
                             action: act.clone(),
-                            badge: "Komut",
+                            badge: t(tr, "Command", "Komut"),
                         },
                     ));
                 }
@@ -443,7 +449,7 @@ impl SpotlightHost {
             };
             if let Some(score) = sc {
                 let (action, badge) = if let Some(h) = app.hwnd {
-                    (SpotlightAction::FocusWindow(h), "Açık")
+                    (SpotlightAction::FocusWindow(h), t(tr, "Open", "Açık"))
                 } else {
                     (
                         SpotlightAction::LaunchPath {
@@ -451,7 +457,7 @@ impl SpotlightHost {
                             args: app.args.clone(),
                             wd: app.wd.clone(),
                         },
-                        "Uygulama",
+                        t(tr, "App", "Uygulama"),
                     )
                 };
                 scored.push((
@@ -576,7 +582,7 @@ impl SpotlightHost {
             draw_text(
                 dc,
                 gfx,
-                "Uygulama, komut veya hesaplama yazın...",
+                t(cfg.is_tr(), "Search apps, commands or calculate...", "Uygulama, komut veya hesaplama yazın..."),
                 text_r,
                 pal.muted.scale_alpha(0.85 * op),
                 &pal.font_family,
@@ -750,7 +756,7 @@ pub fn copy_text_to_clipboard(text: &str) {
     }
 }
 
-fn build_lightweight_app_index(dock_items: &[TaskbarItem]) -> Vec<IndexedApp> {
+fn build_lightweight_app_index(dock_items: &[TaskbarItem], tr: bool) -> Vec<IndexedApp> {
     let mut list = Vec::new();
     let mut seen = HashSet::new();
 
@@ -768,7 +774,7 @@ fn build_lightweight_app_index(dock_items: &[TaskbarItem]) -> Vec<IndexedApp> {
                 subtitle: if it.is_running {
                     it.title.clone()
                 } else {
-                    "Sabitli uygulama".to_string()
+                    t(tr, "Pinned app", "Sabitli uygulama").to_string()
                 },
                 icon: it.icon.clone(),
                 boost: if it.is_running { 40 } else { 25 },
@@ -785,14 +791,15 @@ fn build_lightweight_app_index(dock_items: &[TaskbarItem]) -> Vec<IndexedApp> {
         roots.push(PathBuf::from(progdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
     }
 
+    let start_sub = t(tr, "Start Menu App", "Başlat Menüsü Uygulaması");
     for root in roots {
-        scan_lnk_dir(&root, 0, &mut seen, &mut list);
+        scan_lnk_dir(&root, 0, start_sub, &mut seen, &mut list);
     }
 
     list
 }
 
-fn scan_lnk_dir(dir: &Path, depth: u8, seen: &mut HashSet<String>, out: &mut Vec<IndexedApp>) {
+fn scan_lnk_dir(dir: &Path, depth: u8, start_sub: &str, seen: &mut HashSet<String>, out: &mut Vec<IndexedApp>) {
     if depth > 2 || out.len() > 260 {
         return;
     }
@@ -800,7 +807,7 @@ fn scan_lnk_dir(dir: &Path, depth: u8, seen: &mut HashSet<String>, out: &mut Vec
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            scan_lnk_dir(&p, depth + 1, seen, out);
+            scan_lnk_dir(&p, depth + 1, start_sub, seen, out);
         } else if p
             .extension()
             .and_then(|e| e.to_str())
@@ -823,7 +830,7 @@ fn scan_lnk_dir(dir: &Path, depth: u8, seen: &mut HashSet<String>, out: &mut Vec
                 args: String::new(),
                 wd: String::new(),
                 hwnd: None,
-                subtitle: "Başlat Menüsü Uygulaması".to_string(),
+                subtitle: start_sub.to_string(),
                 icon: None,
                 boost: 0,
             });

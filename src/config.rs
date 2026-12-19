@@ -203,6 +203,7 @@ impl HotkeyBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TaskbarConfig {
+    pub language: String,
     pub hide_native_taskbar: bool,
     pub reserve_screen_space: bool,
     pub run_at_startup: bool,
@@ -292,6 +293,7 @@ pub struct TaskbarConfig {
 impl Default for TaskbarConfig {
     fn default() -> Self {
         Self {
+            language: "en".to_string(),
             hide_native_taskbar: true,
             reserve_screen_space: true,
             run_at_startup: false,
@@ -384,6 +386,11 @@ impl Default for TaskbarConfig {
 }
 
 impl TaskbarConfig {
+    #[inline]
+    pub fn is_tr(&self) -> bool {
+        self.language.eq_ignore_ascii_case("tr")
+    }
+
     pub fn create_default_widgets() -> Vec<WidgetConfig> {
         vec![
             WidgetConfig { id: widget_ids::START_BUTTON.into(), display_name: "Başlat Butonu".into(), zone: TaskbarZone::Left, order: 0, is_enabled: true, scale: 1.0 },
@@ -475,6 +482,9 @@ impl TaskbarConfig {
                 0,
                 HotkeyBinding { action: "Spotlight".into(), ctrl: false, alt: true, shift: false, win: true, key: "Space".into(), enabled: true },
             );
+        }
+        if !self.language.eq_ignore_ascii_case("tr") && !self.language.eq_ignore_ascii_case("en") {
+            self.language = "en".to_string();
         }
         if self.bar_height < 32.0 { self.bar_height = 48.0; }
         if self.icon_size < 14.0 { self.icon_size = 24.0; }

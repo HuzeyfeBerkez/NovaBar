@@ -5,6 +5,7 @@ use crate::gfx::theme::{
     draw_glyph, draw_text, draw_thin_scrollbar, ease_out_quart, fill_circle,
     fill_linear_gradient_rounded, fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba,
 };
+use crate::i18n::t;
 use crate::ui::{create_normal_dcomp_window, register_window_class, HitRegion};
 use crate::win32;
 use std::collections::HashMap;
@@ -51,6 +52,7 @@ pub enum SettingsAction {
     SetPosition(BarPosition),
     SetWidthMode(BarWidthMode),
     SetIndicator(IndicatorStyle),
+    SetLanguage(String),
     ApplyPreset(String),
     ResetDefaults,
 }
@@ -201,8 +203,9 @@ impl SettingsWindow {
             (220, 140)
         };
 
+        let win_title = t(cfg.is_tr(), "NovaBar Settings", "NovaBar Ayarları");
         if let Some(hwnd) =
-            create_normal_dcomp_window(SETTINGS_CLASS, "NovaBar Ayarları", x_px, y_px, w_px, h_px)
+            create_normal_dcomp_window(SETTINGS_CLASS, win_title, x_px, y_px, w_px, h_px)
         {
             if let Ok(surf) = DCompSurface::new(gfx, hwnd, w_px as u32, h_px as u32, dpi) {
                 unsafe {
@@ -545,6 +548,14 @@ impl SettingsWindow {
                 changed = true;
                 need_anim = true;
             }
+            SettingsAction::SetLanguage(lang) => {
+                let prev = read_seg_index(cfg, "lang");
+                self.seg_anim.entry("lang".into()).or_insert(prev);
+                cfg.language = lang;
+                self.last_anim_tick = Instant::now();
+                changed = true;
+                need_anim = true;
+            }
             SettingsAction::ApplyPreset(name) => {
                 cfg.apply_theme_preset(&name);
                 self.last_anim_tick = Instant::now();
@@ -757,7 +768,7 @@ impl SettingsWindow {
         draw_text(
             &dc,
             gfx,
-            "v2.4",
+            "v2.5",
             ver_r,
             mp.subtext.scale_alpha(win_op),
             &mp.font,
@@ -862,11 +873,12 @@ impl SettingsWindow {
             mp.platinum.scale_alpha(win_op),
         );
 
+        let tr = cfg.is_tr();
         let tabs = [
-            (SettingsTab::General, "\u{E713}", "Genel"),
-            (SettingsTab::Appearance, "\u{E790}", "Görünüm"),
-            (SettingsTab::ControlCenter, "\u{E9E9}", "Kontrol Merkezi"),
-            (SettingsTab::System, "\u{E765}", "Sistem"),
+            (SettingsTab::General, "\u{E713}", t(tr, "General", "Genel")),
+            (SettingsTab::Appearance, "\u{E790}", t(tr, "Appearance", "Görünüm")),
+            (SettingsTab::ControlCenter, "\u{E9E9}", t(tr, "Control Center", "Kontrol Merkezi")),
+            (SettingsTab::System, "\u{E765}", t(tr, "System", "Sistem")),
         ];
         for (i, (tab, glyph, label)) in tabs.into_iter().enumerate() {
             let tr = RectF::new(side.x + 12.0, side.y + 68.0 + i as f32 * 44.0, side_w - 24.0, 38.0);
@@ -908,10 +920,22 @@ impl SettingsWindow {
 
         // Right Content Area Header (with smooth tab fade)
         let (title, subtitle) = match self.active_tab {
-            SettingsTab::General => ("Genel", "Dock konumu, otomatik gizleme ve temel davranışlar"),
-            SettingsTab::Appearance => ("Görünüm", "Dock teması, cam efekti ve saat biçimi"),
-            SettingsTab::ControlCenter => ("Kontrol Merkezi", "Kontrol paneli modülleri ve dock simgeleri"),
-            SettingsTab::System => ("Sistem", "Kısayollar ve varsayılan ayarlar"),
+            SettingsTab::General => (
+                t(tr, "General", "Genel"),
+                t(tr, "Language, dock position, auto-hide and core behavior", "Dil, dock konumu, otomatik gizleme ve temel davranışlar"),
+            ),
+            SettingsTab::Appearance => (
+                t(tr, "Appearance", "Görünüm"),
+                t(tr, "Dock theme, glass effect, motion and clock style", "Dock teması, cam efekti, hareket ve saat biçimi"),
+            ),
+            SettingsTab::ControlCenter => (
+                t(tr, "Control Center", "Kontrol Merkezi"),
+                t(tr, "Control panel modules and dock utility icons", "Kontrol paneli modülleri ve dock simgeleri"),
+            ),
+            SettingsTab::System => (
+                t(tr, "System", "Sistem"),
+                t(tr, "Shortcuts and default settings", "Kısayollar ve varsayılan ayarlar"),
+            ),
         };
         draw_text(&dc, gfx, title, RectF::new(cx, outer.y + 18.0, cw_full - 80.0, 26.0), mp.text.scale_alpha(tab_op), &mp.font, 18.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
         draw_text(&dc, gfx, subtitle, RectF::new(cx, outer.y + 44.0, cw_full - 24.0, 18.0), mp.subtext.scale_alpha(tab_op), &mp.font, 11.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
@@ -972,48 +996,57 @@ impl SettingsWindow {
         w: f32,
         op: f32,
     ) {
-        self.draw_section_label(dc, gfx, mp, x, y, w, "BAŞLANGIÇ VE EKRAN", op);
-        draw_matte_group_card(dc, RectF::new(x, *y, w, 50.0 * 3.0), mp, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Windows Başlangıcında Çalıştır", "Oturum açıldığında gecikmesiz başlar", "RunAtStartup", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Tüm Monitörlerde Göster", "Çoklu monitörde her ekranda bağımsız dock", "ShowOnAllMonitors", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Tam Ekranda Gizle", "Tam ekran oyun ve videolarda otomatik gizlenir", "HideOnFullscreen", false, op);
+        let tr = cfg.is_tr();
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "LANGUAGE & STARTUP", "DİL VE BAŞLANGIÇ"), op);
+        draw_matte_group_card(dc, RectF::new(x, *y, w, 52.0 + 50.0 * 3.0), mp, op);
+        self.draw_group_segmented(
+            dc, gfx, mp, cfg, x, y, w, t(tr, "Language", "Dil"), "lang",
+            &[
+                ("English", !tr, SettingsAction::SetLanguage("en".to_string())),
+                ("Türkçe", tr, SettingsAction::SetLanguage("tr".to_string())),
+            ],
+            true, op,
+        );
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Launch at Windows Startup", "Windows Başlangıcında Çalıştır"), t(tr, "Starts instantly at sign-in with zero delay", "Oturum açıldığında gecikmesiz başlar"), "RunAtStartup", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Show on All Monitors", "Tüm Monitörlerde Göster"), t(tr, "Independent dock on every connected display", "Çoklu monitörde her ekranda bağımsız dock"), "ShowOnAllMonitors", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Hide in Fullscreen", "Tam Ekranda Gizle"), t(tr, "Automatically hides during fullscreen games and videos", "Tam ekran oyun ve videolarda otomatik gizlenir"), "HideOnFullscreen", false, op);
         *y += 18.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "KONUM VE BOYUT", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "POSITION & SIZE", "KONUM VE BOYUT"), op);
         draw_matte_group_card(dc, RectF::new(x, *y, w, 52.0 + 52.0 + 62.0), mp, op);
         self.draw_group_segmented(
-            dc, gfx, mp, cfg, x, y, w, "Dock Konumu", "pos",
+            dc, gfx, mp, cfg, x, y, w, t(tr, "Dock Position", "Dock Konumu"), "pos",
             &[
-                ("Alt", cfg.position == BarPosition::Bottom, SettingsAction::SetPosition(BarPosition::Bottom)),
-                ("Üst", cfg.position == BarPosition::Top, SettingsAction::SetPosition(BarPosition::Top)),
+                (t(tr, "Bottom", "Alt"), cfg.position == BarPosition::Bottom, SettingsAction::SetPosition(BarPosition::Bottom)),
+                (t(tr, "Top", "Üst"), cfg.position == BarPosition::Top, SettingsAction::SetPosition(BarPosition::Top)),
             ],
             true, op,
         );
         self.draw_group_segmented(
-            dc, gfx, mp, cfg, x, y, w, "Genişlik Modu", "width",
+            dc, gfx, mp, cfg, x, y, w, t(tr, "Width Mode", "Genişlik Modu"), "width",
             &[
-                ("Otomatik", cfg.width_mode != BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::AutoFit)),
-                ("Tam Genişlik", cfg.width_mode == BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::FullWidth)),
+                (t(tr, "Auto Fit", "Otomatik"), cfg.width_mode != BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::AutoFit)),
+                (t(tr, "Full Width", "Tam Genişlik"), cfg.width_mode == BarWidthMode::FullWidth, SettingsAction::SetWidthMode(BarWidthMode::FullWidth)),
             ],
             true, op,
         );
-        self.draw_group_slider(dc, gfx, mp, x, y, w, "Dock Boyutu", &format!("{:.0} px", cfg.bar_height), "BarHeight", cfg.bar_height, 38.0, 64.0, false, op);
+        self.draw_group_slider(dc, gfx, mp, x, y, w, t(tr, "Dock Size", "Dock Boyutu"), &format!("{:.0} px", cfg.bar_height), "BarHeight", cfg.bar_height, 38.0, 64.0, false, op);
         *y += 18.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "OTOMATİK GİZLEME VE EKSTRALAR", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "AUTO-HIDE & FEATURES", "OTOMATİK GİZLEME VE EKSTRALAR"), op);
         let auto_rows_h = if cfg.auto_hide { 50.0 + 62.0 + 50.0 * 4.0 } else { 50.0 * 5.0 };
         draw_matte_group_card(dc, RectF::new(x, *y, w, auto_rows_h), mp, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Otomatik Gizle (Alt Çizgi)", "Fare yalnızca ortadaki alt çizgiye gelince açılır", "AutoHide", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Auto-Hide (Bottom Indicator)", "Otomatik Gizle (Alt Çizgi)"), t(tr, "Reveals only when the cursor reaches the centered indicator", "Fare yalnızca ortadaki alt çizgiye gelince açılır"), "AutoHide", true, op);
         if cfg.auto_hide {
-            self.draw_group_slider(dc, gfx, mp, x, y, w, "Alt Çizgi Genişliği", &format!("{:.0} px", cfg.home_indicator_width), "HomeIndicatorWidth", cfg.home_indicator_width, 80.0, 240.0, true, op);
+            self.draw_group_slider(dc, gfx, mp, x, y, w, t(tr, "Indicator Width", "Alt Çizgi Genişliği"), &format!("{:.0} px", cfg.home_indicator_width), "HomeIndicatorWidth", cfg.home_indicator_width, 80.0, 240.0, true, op);
         }
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Canlı Pencere Önizleme", "Açık uygulama simgesi üzerinde canlı önizleme kartı", "EnableWindowPreviews", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hızlı Arama (Win+Alt+Space)", "Spotlight arama çubuğu (tam ekran oyunlarda otomatik kapanır)", "EnableSpotlight", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Süpürge Pencere Animasyonu", "Küçültme ve büyütmede yumuşak süpürge efekti", "EnableWindowGenieAnimation", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Sağ Medya Paneli", "Çalan müziği dock sağında ayrı cam panelde gösterir", "ShowFloatingMediaPanel", false, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Live Window Previews", "Canlı Pencere Önizleme"), t(tr, "Shows live window thumbnails when hovering dock icons", "Açık uygulama simgesi üzerinde canlı önizleme kartı"), "EnableWindowPreviews", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Quick Search (Win+Alt+Space)", "Hızlı Arama (Win+Alt+Space)"), t(tr, "Spotlight launcher (automatically disabled in fullscreen games)", "Spotlight arama çubuğu (tam ekran oyunlarda otomatik kapanır)"), "EnableSpotlight", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Genie Window Animation", "Süpürge Pencere Animasyonu"), t(tr, "Smooth sweep animation when minimizing or restoring windows", "Küçültme ve büyütmede yumuşak süpürge efekti"), "EnableWindowGenieAnimation", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Floating Media Panel", "Sağ Medya Paneli"), t(tr, "Shows playing media in a separate panel beside the dock", "Çalan müziği dock sağında ayrı cam panelde gösterir"), "ShowFloatingMediaPanel", false, op);
     }
 
-    // ─── TAB 2: GÖRÜNÜM ────────────────────────────────────────────────────────
+    // ─── TAB 2: APPEARANCE ─────────────────────────────────────────────────────
     #[allow(clippy::too_many_arguments)]
     fn render_appearance(
         &mut self,
@@ -1026,21 +1059,22 @@ impl SettingsWindow {
         w: f32,
         op: f32,
     ) {
-        self.draw_section_label(dc, gfx, mp, x, y, w, "DOCK TEMASI", op);
+        let tr = cfg.is_tr();
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "DOCK THEME", "DOCK TEMASI"), op);
 
-        // Two curated macOS-inspired Dock theme cards with live miniature Dock previews!
+        // Two curated Dock theme cards with live miniature Dock previews
         let col_w = (w - 12.0) * 0.5;
         let themes = [
             (
                 "Liquid Glass",
-                "Yumuşak saydam cam yansıması",
+                t(tr, "Subtle translucent glass sheen", "Yumuşak saydam cam yansıması"),
                 true,
                 Rgba::from_u8(24, 34, 52, (235.0 * op) as u8),
                 Rgba::from_u8(88, 166, 255, (255.0 * op) as u8),
             ),
             (
                 "Soft Dark",
-                "Siyah-kömür mat gradyan (Ayarlar teması)",
+                t(tr, "Matte obsidian-charcoal gradient", "Siyah-kömür mat gradyan (Ayarlar teması)"),
                 false,
                 Rgba::from_u8(19, 21, 26, (255.0 * op) as u8),
                 Rgba::from_u8(226, 231, 239, (255.0 * op) as u8),
@@ -1132,31 +1166,31 @@ impl SettingsWindow {
         }
         *y += 124.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "CAM VE ŞEFFAFLIK", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "GLASS & OPACITY", "CAM VE ŞEFFAFLIK"), op);
         draw_matte_group_card(dc, RectF::new(x, *y, w, 50.0 + 62.0 + 62.0), mp, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Liquid Glass Cam Parlaklığı", "Dock ve açılır panellerde yumuşak cam yansıması", "EnableLiquidGlass", true, op);
-        self.draw_group_slider(dc, gfx, mp, x, y, w, "Arka Plan Opaklığı", &format!("{:.0}%", cfg.background_opacity * 100.0), "BackgroundOpacity", cfg.background_opacity, 0.30, 0.96, true, op);
-        self.draw_group_slider(dc, gfx, mp, x, y, w, "Köşe Yuvarlaklığı", &format!("{:.0} px", cfg.corner_radius), "CornerRadius", cfg.corner_radius, 0.0, 24.0, false, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Liquid Glass Sheen", "Liquid Glass Cam Parlaklığı"), t(tr, "Subtle glass highlight on dock and flyout panels", "Dock ve açılır panellerde yumuşak cam yansıması"), "EnableLiquidGlass", true, op);
+        self.draw_group_slider(dc, gfx, mp, x, y, w, t(tr, "Background Opacity", "Arka Plan Opaklığı"), &format!("{:.0}%", cfg.background_opacity * 100.0), "BackgroundOpacity", cfg.background_opacity, 0.30, 0.98, true, op);
+        self.draw_group_slider(dc, gfx, mp, x, y, w, t(tr, "Corner Radius", "Köşe Yuvarlaklığı"), &format!("{:.0} px", cfg.corner_radius), "CornerRadius", cfg.corner_radius, 0.0, 24.0, false, op);
         *y += 18.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "SİMGE, HAREKET VE SAAT", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "ICONS, MOTION & CLOCK", "SİMGE, HAREKET VE SAAT"), op);
         draw_matte_group_card(dc, RectF::new(x, *y, w, 52.0 + 50.0 * 4.0), mp, op);
         self.draw_group_segmented(
-            dc, gfx, mp, cfg, x, y, w, "Aktif Uygulama Göstergesi", "ind",
+            dc, gfx, mp, cfg, x, y, w, t(tr, "Active App Indicator", "Aktif Uygulama Göstergesi"), "ind",
             &[
-                ("Hap", cfg.active_indicator == IndicatorStyle::Pill, SettingsAction::SetIndicator(IndicatorStyle::Pill)),
-                ("Çizgi", cfg.active_indicator == IndicatorStyle::Underline, SettingsAction::SetIndicator(IndicatorStyle::Underline)),
-                ("Nokta", cfg.active_indicator == IndicatorStyle::Dot, SettingsAction::SetIndicator(IndicatorStyle::Dot)),
+                (t(tr, "Pill", "Hap"), cfg.active_indicator == IndicatorStyle::Pill, SettingsAction::SetIndicator(IndicatorStyle::Pill)),
+                (t(tr, "Line", "Çizgi"), cfg.active_indicator == IndicatorStyle::Underline, SettingsAction::SetIndicator(IndicatorStyle::Underline)),
+                (t(tr, "Dot", "Nokta"), cfg.active_indicator == IndicatorStyle::Dot, SettingsAction::SetIndicator(IndicatorStyle::Dot)),
             ],
             true, op,
         );
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hover Büyüme Efekti", "Fare simge üzerine gelince akıcı olarak büyür", "HoverScaleAnimation", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hareket Bulanıklığı (Motion Blur)", "Hızlı animasyon ve geçişlerde sinematik yönlü bulanıklık", "EnableMotionBlur", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Saatte Tarihi Göster", "Saat altında tarih satırı görünür", "ShowDate", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Saniyeyi Göster", "Saat üzerinde canlı saniye gösterimi", "ShowSeconds", false, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Hover Scale Effect", "Hover Büyüme Efekti"), t(tr, "Smoothly enlarges dock icons under the cursor", "Fare simge üzerine gelince akıcı olarak büyür"), "HoverScaleAnimation", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Motion Blur", "Hareket Bulanıklığı (Motion Blur)"), t(tr, "Directional GPU blur during fast transitions", "Hızlı animasyon ve geçişlerde sinematik yönlü bulanıklık"), "EnableMotionBlur", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Show Date on Clock", "Saatte Tarihi Göster"), t(tr, "Displays date line below the clock", "Saat altında tarih satırı görünür"), "ShowDate", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Show Seconds", "Saniyeyi Göster"), t(tr, "Displays live seconds on the dock clock", "Saat üzerinde canlı saniye gösterimi"), "ShowSeconds", false, op);
     }
 
-    // ─── TAB 3: KONTROL MERKEZİ ────────────────────────────────────────────────
+    // ─── TAB 3: CONTROL CENTER ─────────────────────────────────────────────────
     #[allow(clippy::too_many_arguments)]
     fn render_control_center_tab(
         &mut self,
@@ -1169,24 +1203,25 @@ impl SettingsWindow {
         w: f32,
         op: f32,
     ) {
-        self.draw_section_label(dc, gfx, mp, x, y, w, "KONTROL MERKEZİ MODÜLLERİ", op);
+        let tr = cfg.is_tr();
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "CONTROL CENTER MODULES", "KONTROL MERKEZİ MODÜLLERİ"), op);
         draw_matte_group_card(dc, RectF::new(x, *y, w, 50.0 * 6.0), mp, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Wi-Fi ve Bluetooth Kartları", "Hızlı kablosuz bağlantı kontrolleri", "CcShowConnectivity", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hızlı Eylemler", "Koyu Tema, Uyanık Tut, Ekran Al, Kilitle", "CcShowQuickActions", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Monitör Parlaklığı", "Donanım DDC/CI parlaklık kaydırıcısı", "CcShowBrightness", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Ses Düzeyi", "Ana ses çubuğu ve sessize alma", "CcShowVolume", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Çalınan Medya Kartı", "Albüm kapağı ve müzik kontrolleri", "CcShowMedia", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Canlı CPU ve RAM", "Anlık sistem kaynak göstergesi", "CcShowSystemStats", false, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Wi-Fi & Bluetooth Cards", "Wi-Fi ve Bluetooth Kartları"), t(tr, "Quick wireless toggle tiles", "Hızlı kablosuz bağlantı kontrolleri"), "CcShowConnectivity", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Quick Actions", "Hızlı Eylemler"), t(tr, "Dark Mode, Keep Awake, Screenshot, Lock", "Koyu Tema, Uyanık Tut, Ekran Al, Kilitle"), "CcShowQuickActions", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Monitor Brightness", "Monitör Parlaklığı"), t(tr, "Hardware DDC/CI brightness slider", "Donanım DDC/CI parlaklık kaydırıcısı"), "CcShowBrightness", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Master Volume", "Ses Düzeyi"), t(tr, "Main volume slider and mute button", "Ana ses çubuğu ve sessize alma"), "CcShowVolume", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Now Playing Card", "Çalınan Medya Kartı"), t(tr, "Album art and playback controls", "Albüm kapağı ve müzik kontrolleri"), "CcShowMedia", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Live CPU & RAM", "Canlı CPU ve RAM"), t(tr, "Real-time system resource monitor", "Anlık sistem kaynak göstergesi"), "CcShowSystemStats", false, op);
         *y += 18.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "DOCK SAĞ ARAÇ SİMGELERİ", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "DOCK UTILITY ICONS", "DOCK SAĞ ARAÇ SİMGELERİ"), op);
         let widget_list = [
-            (widget_ids::SYSTEM_TRAY, "Arka Plan Uygulamaları (^)", "Gizli sistem tepsisi simgeleri"),
-            (widget_ids::SYSTEM_VOLUME, "Ses Simgesi", "Hızlı ses ve çıkış/giriş cihaz seçimi"),
-            (widget_ids::NETWORK_STATUS, "Ağ Simgesi", "Ethernet ve Wi-Fi durum paneli"),
-            (widget_ids::CONTROL_CENTER, "Kontrol Merkezi Simgesi", "Hızlı sistem kontrol paneli"),
-            (widget_ids::CLOCK, "Saat ve Takvim", "Saat, Türkçe takvim ve Pomodoro"),
-            (widget_ids::SHOW_DESKTOP, "Masaüstünü Göster", "Sağ kenardaki ince masaüstü çubuğu"),
+            (widget_ids::SYSTEM_TRAY, t(tr, "Background Apps (^)", "Arka Plan Uygulamaları (^)"), t(tr, "Hidden system tray icons", "Gizli sistem tepsisi simgeleri")),
+            (widget_ids::SYSTEM_VOLUME, t(tr, "Volume Icon", "Ses Simgesi"), t(tr, "Volume mixer and audio device selector", "Hızlı ses, uygulama mikseri ve cihaz seçimi")),
+            (widget_ids::NETWORK_STATUS, t(tr, "Network Icon", "Ağ Simgesi"), t(tr, "Ethernet and Wi-Fi status panel", "Ethernet ve Wi-Fi durum paneli")),
+            (widget_ids::CONTROL_CENTER, t(tr, "Control Center Icon", "Kontrol Merkezi Simgesi"), t(tr, "Quick system control panel", "Hızlı sistem kontrol paneli")),
+            (widget_ids::CLOCK, t(tr, "Clock & Calendar", "Saat ve Takvim"), t(tr, "Clock, calendar and focus timer", "Saat, takvim ve Pomodoro")),
+            (widget_ids::SHOW_DESKTOP, t(tr, "Show Desktop", "Masaüstünü Göster"), t(tr, "Slim desktop peek strip on the right edge", "Sağ kenardaki ince masaüstü çubuğu")),
         ];
         draw_matte_group_card(dc, RectF::new(x, *y, w, 50.0 * widget_list.len() as f32), mp, op);
         for (i, (wid, title, sub)) in widget_list.iter().enumerate() {
@@ -1208,7 +1243,7 @@ impl SettingsWindow {
         }
     }
 
-    // ─── TAB 4: SİSTEM ─────────────────────────────────────────────────────────
+    // ─── TAB 4: SYSTEM ─────────────────────────────────────────────────────────
     #[allow(clippy::too_many_arguments)]
     fn render_system(
         &mut self,
@@ -1221,15 +1256,16 @@ impl SettingsWindow {
         w: f32,
         op: f32,
     ) {
-        self.draw_section_label(dc, gfx, mp, x, y, w, "KISAYOLLAR", op);
+        let tr = cfg.is_tr();
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "SHORTCUTS", "KISAYOLLAR"), op);
         draw_matte_group_card(dc, RectF::new(x, *y, w, 46.0 * cfg.hotkeys.len().max(1) as f32), mp, op);
         for (i, hk) in cfg.hotkeys.iter().enumerate() {
             let row = RectF::new(x, *y, w, 46.0);
             let label = match hk.action.as_str() {
-                "Spotlight" => "Hızlı Arama (Spotlight)",
-                "ToggleBar" => "NovaBar Göster / Gizle",
-                "OpenSettings" => "NovaBar Ayarlarını Aç",
-                "RestoreWindowsTaskbar" => "NovaBar'dan Çık (Windows Çubuğuna Dön)",
+                "Spotlight" => t(tr, "Quick Search (Spotlight)", "Hızlı Arama (Spotlight)"),
+                "ToggleBar" => t(tr, "Show / Hide NovaBar", "NovaBar Göster / Gizle"),
+                "OpenSettings" => t(tr, "Open NovaBar Settings", "NovaBar Ayarlarını Aç"),
+                "RestoreWindowsTaskbar" => t(tr, "Exit NovaBar (Restore Windows Taskbar)", "NovaBar'dan Çık (Windows Çubuğuna Dön)"),
                 other => other,
             };
             draw_text(dc, gfx, label, RectF::new(row.x + 16.0, row.y, row.w - 154.0, row.h), mp.text.scale_alpha(op), &mp.font, 12.2, Weight::Normal, HAlign::Left, VAlign::Center, false);
@@ -1244,14 +1280,18 @@ impl SettingsWindow {
         }
         *y += 18.0;
 
-        self.draw_section_label(dc, gfx, mp, x, y, w, "OTOMATİK KORUMA VE SENKRONİZASYON", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, t(tr, "PROTECTION & SYNC", "OTOMATİK KORUMA VE SENKRONİZASYON"), op);
         let info = RectF::new(x, *y, w, 92.0);
         draw_matte_group_card(dc, info, mp, op);
-        draw_text(dc, gfx, "Otomatik Sabitleme & Görev Çubuğu Koruması", RectF::new(info.x + 16.0, info.y + 12.0, info.w - 32.0, 19.0), mp.text.scale_alpha(op), &mp.font, 12.4, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+        draw_text(dc, gfx, t(tr, "Auto-Pin Sync & Taskbar Watchdog", "Otomatik Sabitleme & Görev Çubuğu Koruması"), RectF::new(info.x + 16.0, info.y + 12.0, info.w - 32.0, 19.0), mp.text.scale_alpha(op), &mp.font, 12.4, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
         draw_text(
             dc,
             gfx,
-            "• Windows'a sabitlenen uygulamalar otomatik olarak dock'a eklenir.\n• Dock simgelerini sürükleyip bırakarak serbestçe sıralayabilirsin.\n• NovaBar kapandığında Windows görev çubuğu otomatik geri gelir.",
+            t(
+                tr,
+                "• Apps pinned to Windows automatically sync to the dock.\n• Drag and drop dock icons to freely reorder them.\n• Windows taskbar restores automatically whenever NovaBar exits.",
+                "• Windows'a sabitlenen uygulamalar otomatik olarak dock'a eklenir.\n• Dock simgelerini sürükleyip bırakarak serbestçe sıralayabilirsin.\n• NovaBar kapandığında Windows görev çubuğu otomatik geri gelir.",
+            ),
             RectF::new(info.x + 16.0, info.y + 34.0, info.w - 32.0, 50.0),
             mp.subtext.scale_alpha(op),
             &mp.font,
@@ -1278,7 +1318,7 @@ impl SettingsWindow {
             if rh { mp.danger.scale_alpha(0.65 * op) } else { mp.card_border.scale_alpha(op) },
             1.0,
         );
-        draw_text(dc, gfx, "Varsayılan Ayarlara Sıfırla", reset_r, mp.danger.scale_alpha(op), &mp.font, 12.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        draw_text(dc, gfx, t(tr, "Reset to Default Settings", "Varsayılan Ayarlara Sıfırla"), reset_r, mp.danger.scale_alpha(op), &mp.font, 12.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
         *y += 48.0;
     }
 
@@ -1571,6 +1611,7 @@ fn read_toggle_bool(cfg: &TaskbarConfig, id: &str) -> bool {
 
 fn read_seg_index(cfg: &TaskbarConfig, key: &str) -> f32 {
     match key {
+        "lang" => if cfg.is_tr() { 1.0 } else { 0.0 },
         "pos" => if cfg.position == BarPosition::Top { 1.0 } else { 0.0 },
         "width" => if cfg.width_mode == BarWidthMode::FullWidth { 1.0 } else { 0.0 },
         "ind" => match cfg.active_indicator {

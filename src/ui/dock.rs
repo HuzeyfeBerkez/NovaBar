@@ -8,6 +8,7 @@ use crate::gfx::theme::{
     fill_circle, fill_linear_gradient_rounded, fill_rounded_rect, lerp, stroke_rounded_rect, RectF,
     Rgba, ThemePalette,
 };
+use crate::i18n::t;
 use crate::services::window_tracker::TaskbarItem;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
 use crate::win32;
@@ -720,6 +721,7 @@ impl DockWindow {
                 mrect,
                 corner_r.max(12.0),
                 &status.media,
+                cfg.is_tr(),
                 dock_op,
                 self.eq_phase,
                 self.eq_level,
@@ -1308,6 +1310,7 @@ fn render_floating_media_panel(
     rect: RectF,
     radius: f32,
     media: &MediaState,
+    tr: bool,
     op: f32,
     eq_phase: f32,
     eq_level: f32,
@@ -1382,10 +1385,12 @@ fn render_floating_media_panel(
     let text_x = art_rect.x + art_rect.w + 8.0;
     let text_w = (eq_x - text_x - 4.0).max(20.0);
 
+    let m_title = if media.has_media { media.title.as_str() } else { t(tr, "No media playing", "Medya çalmıyor") };
+    let m_artist = if media.has_media { media.artist.as_str() } else { t(tr, "Spotify, YouTube or browser", "Spotify, YouTube veya tarayıcı") };
     draw_text(
         dc,
         gfx,
-        &media.title,
+        m_title,
         RectF::new(text_x, rect.y + 5.0, text_w, rect.h * 0.44),
         pal.text.scale_alpha(op),
         &pal.font_family,
@@ -1398,7 +1403,7 @@ fn render_floating_media_panel(
     draw_text(
         dc,
         gfx,
-        &media.artist,
+        m_artist,
         RectF::new(text_x, rect.y + rect.h * 0.46, text_w, rect.h * 0.40),
         pal.muted.scale_alpha(op),
         &pal.font_family,
