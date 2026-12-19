@@ -74,42 +74,70 @@ fn get_endpoint_volume() -> Option<IAudioEndpointVolume> {
     }
 }
 
-pub fn get_master_volume() -> (i32, bool) {
-    let _g = AUDIO_LOCK.lock().ok();
-    let Some(ep) = get_endpoint_volume() else {
-        return (50, false);
-    };
-    unsafe {
-        let scalar = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5).clamp(0.0, 1.0);
-        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-        ((scalar * 100.0).round() as i32, muted)
-    }
-}
+        // 1. Reuse cached COM endpoint on background audio thread (zero CoCreateInstance churn!)
+        static CACHED_EP: Mutex<Option<SendEndpoint>> = Mutex::new(None);
+        struct SendEndpoint(IAudioEndpointVolume);
+        unsafe impl Send for SendEndpoint {}
 
-pub fn set_master_volume(percent: i32) {
-    let _g = AUDIO_LOCK.lock().ok();
-    let Some(ep) = get_endpoint_volume() else {
-        return;
-    };
-    unsafe {
-        let clamped = (percent.clamp(0, 100) as f32) / 100.0;
-        let _ = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
-        if percent > 0 {
-            let _ = ep.SetMute(false, std::ptr::null());
+        fn get_cached_endpoint() -> Option<IAudioEndpointVolume> {
+            if let Ok(mut guard) = CACHED_EP.lock() {
+                if let Some(ref s) = *guard {
+                    return Some(s.0.clone());
+                }
+                if let Some(fresh) = get_endpoint_volume() {
+                    *guard = Some(SendEndpoint(fresh.clone()));
+                    return Some(fresh);
+                }
+            }
+            None
         }
-    }
-}
 
-pub fn toggle_mute() {
-    let _g = AUDIO_LOCK.lock().ok();
-    let Some(ep) = get_endpoint_volume() else {
-        return;
-    };
-    unsafe {
-        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-        let _ = ep.SetMute(!muted, std::ptr::null());
-    }
-}
+        fn invalidate_cached_endpoint() {
+            if let Ok(mut guard) = CACHED_EP.lock() {
+                *guard = None;
+            }
+        }
+
+        pub fn get_master_volume() -> (i32, bool) {
+            let _g = AUDIO_LOCK.lock().ok();
+            for _ in 0..2 {
+                if let Some(ep) = get_cached_endpoint() {
+                    unsafe {
+                        if let (Ok(scalar), Ok(muted)) = (ep.GetMasterVolumeLevelScalar(), ep.GetMute()) {
+                            return ((scalar.clamp(0.0, 1.0) * 100.0).round() as i32, muted.as_bool());
+                        }
+                    }
+                    invalidate_cached_endpoint();
+                }
+            }
+            (50, false)
+        }
+
+        pub fn set_master_volume(percent: i32) {
+            let _g = AUDIO_LOCK.lock().ok();
+            if let Some(ep) = get_cached_endpoint() {
+                unsafe {
+                    let clamped = (percent.clamp(0, 100) as f32) / 100.0;
+                    if ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null()).is_err() {
+                        invalidate_cached_endpoint();
+                    } else if percent > 0 {
+                        let _ = ep.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+        }
+
+        pub fn toggle_mute() {
+            let _g = AUDIO_LOCK.lock().ok();
+            if let Some(ep) = get_cached_endpoint() {
+                unsafe {
+                    let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    if ep.SetMute(!muted, std::ptr::null()).is_err() {
+                        invalidate_cached_endpoint();
+                    }
+                }
+            }
+        }
 
 pub fn get_audio_devices(input_devices: bool) -> Vec<AudioDeviceInfo> {
     let _g = AUDIO_LOCK.lock().ok();
@@ -193,6 +221,7 @@ pub fn set_default_audio_device(device_id: &str) -> bool {
         let _ = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide_id.as_ptr()), eMultimedia.0);
         let _ = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide_id.as_ptr()), eCommunications.0);
         ((*vtbl).release)(raw_ptr);
+        invalidate_cached_endpoint();
         true
     }
 }

@@ -1,6 +1,5 @@
 use crate::config::{
-    AppRuleAction, AppRuleEntry, BarPosition, BarWidthMode, IndicatorStyle, TaskbarConfig,
-    TaskbarZone,
+    BarPosition, BarWidthMode, IndicatorStyle, TaskbarConfig, TaskbarZone,
 };
 use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
 use crate::gfx::surface::DCompSurface;
@@ -44,11 +43,7 @@ pub enum SettingsAction {
     ToggleWidget(usize),
     CycleWidgetZone(usize),
     MoveWidget(usize, i32),
-    ToggleRule(usize),
-    DeleteRule(usize),
-    AddPresetRule(String),
     ResetDefaults,
-    RestoreWindowsTaskbar,
 }
 
 pub struct SettingsWindow {
@@ -165,8 +160,8 @@ impl SettingsWindow {
         false
     }
 
-    /// Returns `(config_changed, restore_taskbar_requested)`.
-    pub fn on_mouse_down(&mut self, x_px: i32, y_px: i32, gfx: &GfxContext, cfg: &mut TaskbarConfig) -> (bool, bool) {
+    /// Returns `true` if config changed.
+    pub fn on_mouse_down(&mut self, x_px: i32, y_px: i32, gfx: &GfxContext, cfg: &mut TaskbarConfig) -> bool {
         let dx = x_px as f32 / self.dpi_scale;
         let dy = y_px as f32 / self.dpi_scale;
         let Some(act) = self
@@ -176,23 +171,22 @@ impl SettingsWindow {
             .find(|r| r.rect.contains(dx, dy))
             .map(|r| r.action.clone())
         else {
-            return (false, false);
+            return false;
         };
 
         let mut changed = false;
-        let mut restore_req = false;
 
         match act {
             SettingsAction::CloseWindow => {
                 self.close();
-                return (false, false);
+                return false;
             }
             SettingsAction::DragHeader => {
                 unsafe {
                     let _ = ReleaseCapture();
                     let _ = PostMessageW(self.hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
                 }
-                return (false, false);
+                return false;
             }
             SettingsAction::SelectTab(tab) => {
                 self.active_tab = tab;
@@ -252,44 +246,21 @@ impl SettingsWindow {
                     changed = true;
                 }
             }
-            SettingsAction::ToggleRule(idx) => {
-                if let Some(r) = cfg.app_rules.get_mut(idx) {
-                    r.enabled = !r.enabled;
-                    changed = true;
-                }
-            }
-            SettingsAction::DeleteRule(idx) => {
-                if idx < cfg.app_rules.len() {
-                    cfg.app_rules.remove(idx);
-                    changed = true;
-                }
-            }
-            SettingsAction::AddPresetRule(proc_name) => {
-                if !cfg.app_rules.iter().any(|r| r.process_name.eq_ignore_ascii_case(&proc_name)) {
-                    cfg.app_rules.push(AppRuleEntry {
-                        process_name: proc_name,
-                        action: AppRuleAction::HideTaskbar,
-                        enabled: true,
-                    });
-                    changed = true;
-                }
-            }
             SettingsAction::ResetDefaults => {
                 let pins = cfg.pinned_apps.clone();
+                let order = cfg.custom_item_order.clone();
                 *cfg = TaskbarConfig::default();
                 cfg.has_imported_windows_pins = true;
                 cfg.pinned_apps = pins;
+                cfg.custom_item_order = order;
                 changed = true;
-            }
-            SettingsAction::RestoreWindowsTaskbar => {
-                restore_req = true;
             }
         }
 
         if self.is_open() {
             self.render(gfx, cfg);
         }
-        (changed, restore_req)
+        changed
     }
 
     pub fn on_mouse_up(&mut self) -> bool {
@@ -342,7 +313,7 @@ impl SettingsWindow {
         draw_text(&dc, gfx, "NovaBar", RectF::new(side_rect.x + 20.0, side_rect.y + 16.0, 120.0, 24.0), text_col, &pal.font_family, 18.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
         let badge = RectF::new(side_rect.x + 114.0, side_rect.y + 19.0, 74.0, 19.0);
         fill_rounded_rect(&dc, badge, 9.5, accent.with_alpha(0.35));
-        draw_text(&dc, gfx, "Rust v2.0", badge, text_col, &pal.font_family, 10.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+        draw_text(&dc, gfx, "Rust v2.1", badge, text_col, &pal.font_family, 10.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
 
         // Close Button (top-right)
         let close_r = RectF::new(outer.x + outer.w - 42.0, outer.y + 12.0, 30.0, 28.0);
@@ -359,7 +330,7 @@ impl SettingsWindow {
             (SettingsTab::ControlCenter, "\u{E9E9}", "Kontrol Merkezi"),
             (SettingsTab::Items, "\u{E737}", "Öğeler & Sabitler"),
             (SettingsTab::Modules, "\u{F0E2}", "Modül Düzeni"),
-            (SettingsTab::HotkeysRules, "\u{E765}", "Kısayollar & Kurallar"),
+            (SettingsTab::HotkeysRules, "\u{E765}", "Kısayollar & Sistem"),
         ];
         for (i, (tab, glyph, label)) in tabs.into_iter().enumerate() {
             let tr = RectF::new(side_rect.x + 12.0, side_rect.y + 64.0 + i as f32 * 42.0, side_w - 24.0, 36.0);
@@ -393,7 +364,7 @@ impl SettingsWindow {
             SettingsTab::ControlCenter => "iOS Kontrol Merkezi Özelleştirme",
             SettingsTab::Items => "Uygulama Öğeleri & Saat",
             SettingsTab::Modules => "Modül Düzeni (Sol / Orta / Sağ)",
-            SettingsTab::HotkeysRules => "Kısayollar & Uygulama Kuralları",
+            SettingsTab::HotkeysRules => "Kısayollar & Sistem",
         };
         draw_text(&dc, gfx, tab_title, RectF::new(content_x, outer.y + 16.0, content_w - 30.0, 28.0), text_col, &pal.font_family, 17.0, Weight::Bold, HAlign::Left, VAlign::Center, false);
 
@@ -405,9 +376,8 @@ impl SettingsWindow {
 
         match self.active_tab {
             SettingsTab::General => {
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Windows Görev Çubuğunu Gizle", "Yerel görev çubuğu yerine NovaBar kullanılır", "HideNativeTaskbar", cfg.hide_native_taskbar, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ekran Çalışma Alanı Ayır", "Tam ekran pencereler dock altına taşmaz", "ReserveScreenSpace", cfg.reserve_screen_space, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Windows Başlangıcında Çalıştır", "Bilgisayar açıldığında otomatik başlar", "RunAtStartup", cfg.run_at_startup, accent, card_bg, card_border, text_col, muted_col);
+                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ekran Çalışma Alanı Ayır", "Tam ekran olmayan pencereler dock altına taşmaz", "ReserveScreenSpace", cfg.reserve_screen_space, accent, card_bg, card_border, text_col, muted_col);
+                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Windows Başlangıcında Çalıştır", "Bilgisayar açıldığında sıfır gecikmeyle anında başlar", "RunAtStartup", cfg.run_at_startup, accent, card_bg, card_border, text_col, muted_col);
                 self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Tüm Monitörlerde Göster", "Çoklu monitörde her ekranda bağımsız dock", "ShowOnAllMonitors", cfg.show_on_all_monitors, accent, card_bg, card_border, text_col, muted_col);
 
                 // Position chips
@@ -439,8 +409,7 @@ impl SettingsWindow {
                 self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Alt Çizgi Genişliği", &format!("{:.0} px", cfg.home_indicator_width), "HomeIndicatorWidth", cfg.home_indicator_width, 72.0, 260.0, accent, card_bg, card_border, text_col, muted_col);
                 self.draw_slider_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Gizlenme Gecikmesi", &format!("{} ms", cfg.auto_hide_delay_ms), "AutoHideDelayMs", cfg.auto_hide_delay_ms as f64, 150.0, 1500.0, accent, card_bg, card_border, text_col, muted_col);
 
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Tam Ekranda Gizle", "Tam ekran oyun ve videolarda otomatik gizlenir", "HideOnFullscreen", cfg.hide_on_fullscreen, accent, card_bg, card_border, text_col, muted_col);
-                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Sıfır Yük Oyun Modu (Freeze)", "Tam ekran oyunda tüm arka plan taramalarını dondurur", "EnableGameFreezeMode", cfg.enable_game_freeze_mode, accent, card_bg, card_border, text_col, muted_col);
+                self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Tam Ekranda Gizle", "Herhangi bir uygulama veya oyun tam ekrana geçince Windows gibi otomatik gizlenir", "HideOnFullscreen", cfg.hide_on_fullscreen, accent, card_bg, card_border, text_col, muted_col);
                 self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Süpürge Pencere Animasyonu (Genie)", "Pencere küçültme/büyütmede yumuşak macOS süpürge efekti", "EnableWindowGenieAnimation", cfg.enable_window_genie_animation, accent, card_bg, card_border, text_col, muted_col);
                 self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Ayrı Sağ Medya Paneli", "Çalan müziği dock sağında ayrı Liquid Glass panelde gösterir", "ShowFloatingMediaPanel", cfg.show_floating_media_panel, accent, card_bg, card_border, text_col, muted_col);
                 self.draw_toggle_row(&dc, gfx, &pal, view.x, &mut cy, cw, "Sadece Medya Çalarken Göster", "Müzik/video yokken sağ medya panelini gizler", "MediaPanelOnlyWhenPlaying", cfg.media_panel_only_when_playing, accent, card_bg, card_border, text_col, muted_col);
@@ -557,59 +526,29 @@ impl SettingsWindow {
                     let label = match hk.action.as_str() {
                         "ToggleBar" => "NovaBar Göster / Gizle",
                         "OpenSettings" => "NovaBar Ayarlarını Aç",
-                        "RestoreWindowsTaskbar" => "Acil Kurtarma (Windows Görev Çubuğunu Geri Getir)",
+                        "RestoreWindowsTaskbar" => "NovaBar'dan Çık ve Windows Görev Çubuğuna Dön",
                         other => other,
                     };
                     draw_text(&dc, gfx, label, RectF::new(row.x + 14.0, row.y, cw - 150.0, row.h), text_col, &pal.font_family, 12.0, Weight::Normal, HAlign::Left, VAlign::Center, false);
                     let kchip = RectF::new(row.x + row.w - 134.0, row.y + 8.0, 122.0, 24.0);
-                    fill_rounded_rect(&dc, kchip, 7.0, accent.with_alpha(0.18));
-                    draw_text(&dc, gfx, &hk.format_display(), kchip, accent, &pal.font_family, 11.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+                    fill_rounded_rect(&dc, kchip, 7.0, accent.with_alpha(0.30));
+                    draw_text(&dc, gfx, &hk.format_display(), kchip, text_col, &pal.font_family, 11.0, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
                     cy += 46.0;
                 }
 
-                cy += 10.0;
-                draw_text(&dc, gfx, "Uygulama Gizleme Kuralları", RectF::new(view.x, cy, cw, 22.0), text_col, &pal.font_family, 13.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                cy += 26.0;
+                cy += 12.0;
+                let auto_box = RectF::new(view.x, cy, cw, 62.0);
+                fill_rounded_rect(&dc, auto_box, 11.0, Rgba::from_u8(52, 211, 153, 22));
+                stroke_rounded_rect(&dc, auto_box.inset(0.5), 10.5, Rgba::from_u8(52, 211, 153, 72), 1.0);
+                draw_text(&dc, gfx, "Otomatik Görev Çubuğu Koruması Aktif", RectF::new(auto_box.x + 14.0, auto_box.y + 9.0, auto_box.w - 28.0, 18.0), Rgba::from_u8(52, 211, 153, 255), &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
+                draw_text(&dc, gfx, "NovaBar kapandığında veya sonlandırıldığında Windows'un kendi görev çubuğu otomatik olarak anında geri gelir.", RectF::new(auto_box.x + 14.0, auto_box.y + 30.0, auto_box.w - 28.0, 22.0), muted_col, &pal.font_family, 10.8, Weight::Normal, HAlign::Left, VAlign::Center, true);
+                cy += 76.0;
 
-                for (idx, r) in cfg.app_rules.iter().enumerate() {
-                    let row = RectF::new(view.x, cy, cw, 42.0);
-                    fill_rounded_rect(&dc, row, 10.0, card_bg);
-                    stroke_rounded_rect(&dc, row.inset(0.5), 9.5, card_border, 1.0);
-                    draw_text(&dc, gfx, &r.process_name, RectF::new(row.x + 14.0, row.y, cw - 140.0, row.h), text_col, &pal.font_family, 12.0, Weight::SemiBold, HAlign::Left, VAlign::Center, false);
-                    let tr = RectF::new(row.x + row.w - 94.0, row.y + 10.0, 42.0, 22.0);
-                    let th = self.push_hit(tr, SettingsAction::ToggleRule(idx));
-                    draw_pill_toggle(&dc, tr.x, tr.y, r.enabled, accent, th);
-                    let del = RectF::new(row.x + row.w - 42.0, row.y + 7.0, 28.0, 28.0);
-                    let dh = self.push_hit(del, SettingsAction::DeleteRule(idx));
-                    if dh { fill_rounded_rect(&dc, del, 7.0, Rgba::from_u8(239, 68, 68, 120)); }
-                    draw_glyph(&dc, gfx, "\u{E74D}", del, Rgba::from_u8(252, 129, 129, 255), 12.0);
-                    cy += 48.0;
-                }
-
-                // Quick add popular games
-                let quick_games = ["League of Legends", "GTA5", "FortniteClient-Win64-Shipping"];
-                let qw = (cw - 16.0) / 3.0;
-                for (i, g) in quick_games.into_iter().enumerate() {
-                    let qr = RectF::new(view.x + i as f32 * (qw + 8.0), cy + 4.0, qw, 30.0);
-                    let qh = self.push_hit(qr, SettingsAction::AddPresetRule(g.to_string()));
-                    fill_rounded_rect(&dc, qr, 8.0, if qh { accent.with_alpha(0.24) } else { card_bg });
-                    stroke_rounded_rect(&dc, qr.inset(0.5), 7.5, card_border, 1.0);
-                    draw_text(&dc, gfx, &format!("+ {}", g), qr, muted_col, &pal.font_family, 10.5, Weight::Normal, HAlign::Center, VAlign::Center, false);
-                }
-                cy += 48.0;
-
-                // Action buttons: Restore Windows Taskbar & Reset Defaults
-                let b1 = RectF::new(view.x, cy, (cw - 10.0) * 0.5, 38.0);
-                let b2 = RectF::new(b1.x + b1.w + 10.0, cy, b1.w, 38.0);
-                let h1 = self.push_hit(b1, SettingsAction::RestoreWindowsTaskbar);
-                fill_rounded_rect(&dc, b1, 10.0, if h1 { accent.with_alpha(0.28) } else { card_bg });
-                stroke_rounded_rect(&dc, b1.inset(0.5), 9.5, accent.with_alpha(0.45), 1.0);
-                draw_text(&dc, gfx, "Windows Görev Çubuğunu Geri Getir", b1, text_col, &pal.font_family, 11.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
-
+                let b2 = RectF::new(view.x, cy, cw, 38.0);
                 let h2 = self.push_hit(b2, SettingsAction::ResetDefaults);
                 fill_rounded_rect(&dc, b2, 10.0, if h2 { Rgba::from_u8(239, 68, 68, 90) } else { card_bg });
                 stroke_rounded_rect(&dc, b2.inset(0.5), 9.5, Rgba::from_u8(239, 68, 68, 110), 1.0);
-                draw_text(&dc, gfx, "Varsayılan Ayarlara Sıfırla", b2, Rgba::from_u8(252, 129, 129, 255), &pal.font_family, 11.5, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
+                draw_text(&dc, gfx, "Varsayılan Ayarlara Sıfırla", b2, Rgba::from_u8(252, 129, 129, 255), &pal.font_family, 11.8, Weight::SemiBold, HAlign::Center, VAlign::Center, false);
                 cy += 48.0;
             }
         }

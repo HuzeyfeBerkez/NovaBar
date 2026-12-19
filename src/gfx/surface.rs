@@ -1,12 +1,17 @@
 use crate::gfx::d2d::GfxContext;
+use crate::win32::icons::IconBitmap;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -27,6 +32,10 @@ pub struct DCompSurface {
     pub width_px: u32,
     pub height_px: u32,
     pub dpi_scale: f32,
+    /// Single reusable GPU solid brush (eliminates ~150 COM allocations per frame!)
+    pub solid_brush: ID2D1SolidColorBrush,
+    /// Per-surface GPU bitmap cache keyed by Arc::as_ptr(IconBitmap) (0 texture uploads during animations!)
+    bitmap_cache: RefCell<HashMap<usize, ID2D1Bitmap1>>,
 }
 
 impl DCompSurface {
@@ -63,6 +72,12 @@ impl DCompSurface {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
+            let solid_brush = ID2D1RenderTarget::CreateSolidColorBrush(
+                &dc,
+                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                None,
+            )?;
+
             let dcomp_target = gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
             let dcomp_visual = gfx.dcomp.CreateVisual()?;
             dcomp_visual.SetContent(&swapchain)?;
@@ -79,6 +94,8 @@ impl DCompSurface {
                 width_px: w,
                 height_px: h,
                 dpi_scale: dpi_scale.max(1.0),
+                solid_brush,
+                bitmap_cache: RefCell::new(HashMap::new()),
             };
             surf.bind_backbuffer()?;
             Ok(surf)
@@ -122,9 +139,29 @@ impl DCompSurface {
         unsafe {
             self.dc.SetTarget(None);
             self.target_bitmap = None;
-            let _ = self.swapchain.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0));
+            let _ = self.swapchain.ResizeBuffers(
+                2,
+                w,
+                h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+            );
             let _ = self.bind_backbuffer();
         }
+    }
+
+    pub fn get_or_upload_bitmap(&self, bmp: &Arc<IconBitmap>) -> Option<ID2D1Bitmap1> {
+        let key = Arc::as_ptr(bmp) as usize;
+        if let Some(cached) = self.bitmap_cache.borrow().get(&key) {
+            return Some(cached.clone());
+        }
+        let created = GfxContext::create_bitmap_from_bgra(&self.dc, bmp)?;
+        let mut cache = self.bitmap_cache.borrow_mut();
+        if cache.len() > 96 {
+            cache.clear();
+        }
+        cache.insert(key, created.clone());
+        Some(created)
     }
 
     pub fn begin_draw(&self) {

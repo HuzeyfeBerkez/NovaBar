@@ -1,6 +1,6 @@
 [package]
 name = "NovaBar"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Ultra-lightweight native Rust Liquid Glass Dock & iOS Control Center for Windows 10/11"
 
@@ -29,6 +29,7 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",

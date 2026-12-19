@@ -4,14 +4,15 @@ use crate::config::{
 use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
 use crate::gfx::surface::DCompSurface;
 use crate::gfx::theme::{
-    draw_glyph, draw_icon_bitmap, draw_liquid_glass_panel, draw_text, ease_out_quart, fill_circle,
-    fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba, ThemePalette,
+    draw_cached_icon_bitmap, draw_glyph, draw_liquid_glass_panel, draw_text, ease_out_quart,
+    fill_circle, fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba, ThemePalette,
 };
 use crate::services::window_tracker::TaskbarItem;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
 use crate::win32;
 use crate::win32::media::MediaState;
 use crate::win32::radios::{BatteryInfo, NetworkInfo};
+use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -76,6 +77,11 @@ pub struct DockWindow {
     pub pill_rect_dip: RectF,
     pub main_dock_rect_dip: RectF,
     pub media_panel_rect_dip: Option<RectF>,
+    /// Per-icon smooth 120fps hover animation progress (0.0 .. 1.0)
+    pub hover_lerp: HashMap<String, f32>,
+    /// Per-icon smooth horizontal slide position for drag-and-drop reordering
+    pub slot_visual_x: HashMap<String, f32>,
+    pub last_anim_tick: Instant,
 }
 
 impl DockWindow {
@@ -116,6 +122,9 @@ impl DockWindow {
             pill_rect_dip: RectF::default(),
             main_dock_rect_dip: RectF::default(),
             media_panel_rect_dip: None,
+            hover_lerp: HashMap::new(),
+            slot_visual_x: HashMap::new(),
+            last_anim_tick: Instant::now(),
         })
     }
 
@@ -140,7 +149,45 @@ impl DockWindow {
 
     pub fn needs_animation(&self) -> bool {
         let target = if self.target_revealed { 1.0 } else { 0.0 };
-        (self.reveal_progress - target).abs() > 0.004
+        if (self.reveal_progress - target).abs() > 0.003 {
+            return true;
+        }
+        // Keep 120fps timer running while any icon hover lift is mid-transition
+        for &v in self.hover_lerp.values() {
+            if v > 0.01 && v < 0.99 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Advances smooth per-icon hover interpolation using frame-rate-independent exponential damping.
+    pub fn step_micro_animations(&mut self, items: &[TaskbarItem]) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
+        self.last_anim_tick = now;
+        let alpha = 1.0 - (-22.0 * dt).exp();
+        let hovered_key = match self.hover_action {
+            Some(DockAction::TaskItem(i)) => items.get(i).map(|it| it.key.as_str()),
+            _ => None,
+        };
+
+        let mut moved = false;
+        for it in items {
+            let target = if hovered_key == Some(it.key.as_str()) { 1.0 } else { 0.0 };
+            let cur = self.hover_lerp.entry(it.key.clone()).or_insert(0.0);
+            if (*cur - target).abs() > 0.004 {
+                *cur += (target - *cur) * alpha;
+                if (*cur - target).abs() <= 0.008 {
+                    *cur = target;
+                }
+                moved = true;
+            }
+        }
+        if self.hover_lerp.len() > items.len() + 24 {
+            self.hover_lerp.retain(|_, v| *v > 0.005);
+        }
+        moved
     }
 
     pub fn update_auto_hide(&mut self, cfg: &TaskbarConfig, any_flyout_open: bool) -> bool {
@@ -401,7 +448,7 @@ impl DockWindow {
 
         let mut lx = inner_left;
         render_zone(
-            &surf.dc,
+            surf,
             gfx,
             cfg,
             &pal,
@@ -414,6 +461,7 @@ impl DockWindow {
             mod_sp,
             dock_op,
             self.hover_action.as_ref(),
+            &self.hover_lerp,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -421,7 +469,7 @@ impl DockWindow {
         let rx_start = (inner_right - right_w).max(lx + 8.0);
         let mut rx = rx_start;
         render_zone(
-            &surf.dc,
+            surf,
             gfx,
             cfg,
             &pal,
@@ -434,6 +482,7 @@ impl DockWindow {
             mod_sp,
             dock_op,
             self.hover_action.as_ref(),
+            &self.hover_lerp,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -448,7 +497,7 @@ impl DockWindow {
         };
         let mut cx = cx_start;
         render_zone(
-            &surf.dc,
+            surf,
             gfx,
             cfg,
             &pal,
@@ -461,6 +510,7 @@ impl DockWindow {
             mod_sp,
             dock_op,
             self.hover_action.as_ref(),
+            &self.hover_lerp,
             drag_visual,
             &mut self.hit_regions,
         );
@@ -470,7 +520,7 @@ impl DockWindow {
             let mrect = RectF::new(dock_rect.x + dock_rect.w + media_gap, dock_rect.y, media_w, bar_h);
             self.media_panel_rect_dip = Some(mrect);
             render_floating_media_panel(
-                &surf.dc,
+                surf,
                 gfx,
                 &pal,
                 mrect,
@@ -631,7 +681,7 @@ fn measure_zone_width(
 
 #[allow(clippy::too_many_arguments)]
 fn render_zone(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    surf: &DCompSurface,
     gfx: &GfxContext,
     cfg: &TaskbarConfig,
     pal: &ThemePalette,
@@ -644,9 +694,11 @@ fn render_zone(
     mod_sp: f32,
     op: f32,
     hover: Option<&DockAction>,
+    hover_lerp: &HashMap<String, f32>,
     drag_visual: Option<DragVisual>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
+    let dc = &surf.dc;
     let sp = mod_sp.max(3.0);
     let btn_h = (bar_h - 10.0).clamp(26.0, 44.0);
     let btn_y = dock_y + (bar_h - btn_h) * 0.5;
@@ -715,6 +767,7 @@ fn render_zone(
                         stroke_rounded_rect(dc, rect.inset(2.5), (btn_r - 0.5).max(0.0), pal.accent.with_alpha(0.42 * op), 1.0);
                         floating_drag = Some((rect, it));
                     } else {
+                        let hov_t = hover_lerp.get(&it.key).copied().unwrap_or(if hov { 1.0 } else { 0.0 });
                         if it.is_active {
                             let bg = if cfg.active_indicator == IndicatorStyle::BackgroundGlow {
                                 pal.accent.with_alpha(0.32 * op)
@@ -723,23 +776,23 @@ fn render_zone(
                             };
                             fill_rounded_rect(dc, rect, btn_r, bg);
                             stroke_rounded_rect(dc, rect.inset(0.5), (btn_r - 0.5).max(0.0), pal.border.scale_alpha(0.45 * op), 0.9);
-                        } else if hov {
-                            fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                        } else if hov_t > 0.01 {
+                            fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op * hov_t));
                         }
 
-                        // Icon with subtle hover scale lift
-                        let lift = if hov && cfg.hover_scale_animation { 1.6 } else { 0.0 };
-                        let draw_sz = icon_sz + lift * 1.4;
+                        // Silky 120fps interpolated hover scale & lift
+                        let lift = if cfg.hover_scale_animation { 2.2 * hov_t } else { 0.0 };
+                        let draw_sz = icon_sz + lift * 1.45;
                         let ix = if cfg.show_window_titles && it.is_running {
                             rect.x + 8.0
                         } else {
                             rect.x + (rect.w - draw_sz) * 0.5
                         };
-                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - lift * 0.4;
+                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - lift * 0.5;
                         let icon_rect = RectF::new(ix, icon_y, draw_sz, draw_sz);
 
                         if let Some(ref bmp) = it.icon {
-                            draw_icon_bitmap(dc, bmp, icon_rect, if it.is_minimized { 0.72 * op } else { op });
+                            draw_cached_icon_bitmap(surf, bmp, icon_rect, if it.is_minimized { 0.72 * op } else { op });
                         } else {
                             draw_glyph(dc, gfx, "\u{E737}", icon_rect, pal.text.scale_alpha(0.85 * op), 16.0);
                         }
@@ -808,7 +861,7 @@ fn render_zone(
                         draw_sz,
                     );
                     if let Some(ref bmp) = it.icon {
-                        draw_icon_bitmap(dc, bmp, icon_rect, op);
+                        draw_cached_icon_bitmap(surf, bmp, icon_rect, op);
                     } else {
                         draw_glyph(dc, gfx, "\u{E737}", icon_rect, pal.text.scale_alpha(op), 16.0);
                     }
@@ -960,7 +1013,7 @@ fn render_zone(
 
 #[allow(clippy::too_many_arguments)]
 fn render_floating_media_panel(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    surf: &DCompSurface,
     gfx: &GfxContext,
     pal: &ThemePalette,
     rect: RectF,
@@ -970,13 +1023,14 @@ fn render_floating_media_panel(
     hover: Option<&DockAction>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
+    let dc = &surf.dc;
     draw_liquid_glass_panel(dc, rect, radius, pal, op);
 
     let art_sz = (rect.h - 14.0).clamp(24.0, 38.0);
     let art_rect = RectF::new(rect.x + 8.0, rect.y + (rect.h - art_sz) * 0.5, art_sz, art_sz);
     fill_rounded_rect(dc, art_rect, 7.0, Rgba::new(1.0, 1.0, 1.0, 0.08 * op));
     if let Some(ref bmp) = media.album_art {
-        draw_icon_bitmap(dc, bmp, art_rect, op);
+        draw_cached_icon_bitmap(surf, bmp, art_rect, op);
     } else {
         draw_glyph(dc, gfx, "\u{E8D6}", art_rect, pal.accent.scale_alpha(0.9 * op), 15.0);
     }

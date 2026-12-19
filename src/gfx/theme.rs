@@ -1,6 +1,8 @@
 use crate::config::TaskbarConfig;
 use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
+use crate::gfx::surface::DCompSurface;
 use crate::win32::icons::IconBitmap;
+use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -542,6 +544,30 @@ pub fn draw_icon_bitmap(
         unsafe {
             ID2D1RenderTarget::DrawBitmap(
                 dc,
+                &d2d_bmp,
+                Some(&rect.to_d2d()),
+                opacity.clamp(0.0, 1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+}
+
+/// Zero-upload GPU-cached bitmap draw (60-120 FPS animation fast path!).
+pub fn draw_cached_icon_bitmap(
+    surf: &DCompSurface,
+    bmp: &Arc<IconBitmap>,
+    rect: RectF,
+    opacity: f32,
+) {
+    if opacity <= 0.01 || rect.w <= 1.0 || rect.h <= 1.0 {
+        return;
+    }
+    if let Some(d2d_bmp) = surf.get_or_upload_bitmap(bmp) {
+        unsafe {
+            ID2D1RenderTarget::DrawBitmap(
+                &surf.dc,
                 &d2d_bmp,
                 Some(&rect.to_d2d()),
                 opacity.clamp(0.0, 1.0),

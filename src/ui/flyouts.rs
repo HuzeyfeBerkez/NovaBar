@@ -2,9 +2,9 @@ use crate::config::{BarPosition, TaskbarConfig};
 use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
 use crate::gfx::surface::DCompSurface;
 use crate::gfx::theme::{
-    draw_glass_card, draw_glyph, draw_icon_bitmap, draw_liquid_glass_panel, draw_modern_slider,
-    draw_text, draw_thin_scrollbar, ease_out_quart, fill_circle, fill_rounded_rect, lerp,
-    stroke_rounded_rect, RectF, Rgba, ThemePalette,
+    draw_cached_icon_bitmap, draw_glass_card, draw_glyph, draw_liquid_glass_panel,
+    draw_modern_slider, draw_text, draw_thin_scrollbar, ease_out_quart, fill_circle,
+    fill_rounded_rect, lerp, stroke_rounded_rect, RectF, Rgba, ThemePalette,
 };
 use crate::services::tray_proxy::BackgroundTrayApp;
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
@@ -106,6 +106,7 @@ pub struct FlyoutHost {
     pub input_expanded: bool,
     output_anim: f32,
     input_anim: f32,
+    last_anim_tick: Instant,
     pub scroll_y: f32,
     max_scroll_y: f32,
 
@@ -141,6 +142,7 @@ impl FlyoutHost {
             input_expanded: false,
             output_anim: 0.0,
             input_anim: 0.0,
+            last_anim_tick: Instant::now(),
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             cal_year: now.year,
@@ -296,21 +298,25 @@ impl FlyoutHost {
             }
         }
 
-        // Smooth accordion animation for Volume Flyout (anchored upward cleanly above dock!)
+        // Frame-rate-independent smooth 120fps accordion animation for Volume Flyout!
         if self.kind == Some(FlyoutKind::Volume) {
+            let now = Instant::now();
+            let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
+            self.last_anim_tick = now;
+            let k = 1.0 - (-18.0 * dt).exp();
             let ot = if self.output_expanded { 1.0 } else { 0.0 };
             let it = if self.input_expanded { 1.0 } else { 0.0 };
             let mut changed = false;
-            if (self.output_anim - ot).abs() > 0.005 {
-                self.output_anim += (ot - self.output_anim) * 0.28;
-                if (self.output_anim - ot).abs() <= 0.01 {
+            if (self.output_anim - ot).abs() > 0.004 {
+                self.output_anim += (ot - self.output_anim) * k;
+                if (self.output_anim - ot).abs() <= 0.008 {
                     self.output_anim = ot;
                 }
                 changed = true;
             }
-            if (self.input_anim - it).abs() > 0.005 {
-                self.input_anim += (it - self.input_anim) * 0.28;
-                if (self.input_anim - it).abs() <= 0.01 {
+            if (self.input_anim - it).abs() > 0.004 {
+                self.input_anim += (it - self.input_anim) * k;
+                if (self.input_anim - it).abs() <= 0.008 {
                     self.input_anim = it;
                 }
                 changed = true;
@@ -522,11 +528,11 @@ impl FlyoutHost {
         draw_liquid_glass_panel(&surf.dc, panel, radius, &pal, op);
 
         match kind {
-            FlyoutKind::ControlCenter => self.render_control_center(&dc, gfx, cfg, &pal, panel, data, op),
+            FlyoutKind::ControlCenter => self.render_control_center(&surf, gfx, cfg, &pal, panel, data, op),
             FlyoutKind::Volume => self.render_volume(&dc, gfx, &pal, panel, data, op),
             FlyoutKind::Network => self.render_network(&dc, gfx, &pal, panel, data, op),
             FlyoutKind::Calendar => self.render_calendar(&dc, gfx, &pal, panel, op),
-            FlyoutKind::Tray => self.render_tray(&dc, gfx, &pal, panel, data, op),
+            FlyoutKind::Tray => self.render_tray(&surf, gfx, &pal, panel, data, op),
         }
 
         surf.end_draw(gfx);
@@ -545,7 +551,7 @@ impl FlyoutHost {
 
     fn render_control_center(
         &mut self,
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        surf: &DCompSurface,
         gfx: &GfxContext,
         cfg: &TaskbarConfig,
         pal: &ThemePalette,
@@ -553,6 +559,7 @@ impl FlyoutHost {
         data: &FlyoutData,
         op: f32,
     ) {
+        let dc = &surf.dc;
         let x = panel.x + 16.0;
         let cw = panel.w - 32.0;
         let mut y = panel.y + 14.0;
@@ -665,7 +672,7 @@ impl FlyoutHost {
             let art_r = RectF::new(card.x + 10.0, card.y + 12.0, 50.0, 50.0);
             fill_rounded_rect(&dc, art_r, 9.0, Rgba::new(1.0, 1.0, 1.0, 0.08 * op));
             if let Some(ref bmp) = data.media.album_art {
-                draw_icon_bitmap(&dc, bmp, art_r, op);
+                draw_cached_icon_bitmap(surf, bmp, art_r, op);
             } else {
                 draw_glyph(&dc, gfx, "\u{E8D6}", art_r, pal.accent.scale_alpha(op), 18.0);
             }
@@ -1083,13 +1090,14 @@ impl FlyoutHost {
 
     fn render_tray(
         &mut self,
-        dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        surf: &DCompSurface,
         gfx: &GfxContext,
         pal: &ThemePalette,
         panel: RectF,
         data: &FlyoutData,
         op: f32,
     ) {
+        let dc = &surf.dc;
         let x = panel.x + 14.0;
         let cw = panel.w - 28.0;
         let y = panel.y + 12.0;
@@ -1122,7 +1130,7 @@ impl FlyoutHost {
 
             let icon_r = RectF::new(cell.x + (cell.w - 24.0) * 0.5, cell.y + 6.0, 24.0, 24.0);
             if let Some(ref bmp) = app.icon {
-                draw_icon_bitmap(&dc, bmp, icon_r, op);
+                draw_cached_icon_bitmap(surf, bmp, icon_r, op);
             } else {
                 draw_glyph(&dc, gfx, "\u{E737}", icon_r, pal.text.scale_alpha(op), 16.0);
             }

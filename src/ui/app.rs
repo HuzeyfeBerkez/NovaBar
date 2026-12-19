@@ -1,8 +1,6 @@
-use crate::config::{
-    self, to_wide, BarWidthMode, TaskbarConfig,
-};
+use crate::config::{self, to_wide, BarWidthMode, TaskbarConfig};
 use crate::gfx::d2d::GfxContext;
-use crate::services::fullscreen::FullscreenRulesService;
+use crate::services::fullscreen::FullscreenService;
 use crate::services::genie::WindowGenieAnimator;
 use crate::services::native_taskbar::NativeTaskbarService;
 use crate::services::tray_proxy::{BackgroundTrayApp, TrayProxyService};
@@ -26,20 +24,21 @@ use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Devices::Radios::RadioKind;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
-    MOD_CONTROL, MOD_SHIFT,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
     HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
-    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
+    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
     WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
@@ -48,15 +47,17 @@ const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
 const HSHELL_FLASH: u32 = 0x8006;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const TIMER_ANIM: usize = 1; // 16ms ONLY while animations are active!
-const TIMER_FAST: usize = 2; // 180ms TrayGuard + Auto-Hide + dirty window check
-const TIMER_SLOW: usize = 3; // 1000ms Clock + Fullscreen + Volume/Media/Metrics
+const TIMER_ANIM: usize = 1; // 8ms (~120 FPS) ONLY while animations are actively running!
+const TIMER_FAST: usize = 2; // 120ms TrayGuard + Fullscreen + Auto-Hide + dirty windows
+const TIMER_SLOW: usize = 3; // 1000ms Clock + Flyout live refresh
 
 const HK_TOGGLE_BAR: i32 = 101;
 const HK_OPEN_SETTINGS: i32 = 102;
-const HK_RESTORE_TASKBAR: i32 = 103;
+const HK_EXIT_RESTORE: i32 = 103;
 
 static PIN_FOLDER_DIRTY: AtomicBool = AtomicBool::new(false);
+static WORKER_STOP: AtomicBool = AtomicBool::new(false);
+static WORKER_PAUSED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP: RefCell<Option<AppController>> = const { RefCell::new(None) };
@@ -69,6 +70,25 @@ fn with_app<R>(f: impl FnOnce(&mut AppController) -> R) -> Option<R> {
         };
         borrow.as_mut().map(f)
     })
+}
+
+#[derive(Clone)]
+struct BgStatus {
+    volume_percent: i32,
+    is_muted: bool,
+    network: NetworkInfo,
+    battery: BatteryInfo,
+}
+
+impl Default for BgStatus {
+    fn default() -> Self {
+        Self {
+            volume_percent: 50,
+            is_muted: false,
+            network: NetworkInfo::default(),
+            battery: BatteryInfo::default(),
+        }
+    }
 }
 
 struct DockDragState {
@@ -86,11 +106,12 @@ pub struct AppController {
     last_startup_reg: bool,
     native_taskbar: NativeTaskbarService,
     window_tracker: WindowTrackerService,
-    fullscreen: FullscreenRulesService,
+    fullscreen: FullscreenService,
     tray_proxy: TrayProxyService,
     genie: WindowGenieAnimator,
     media_ctrl: MediaController,
     radios: Arc<Mutex<RadioSnapshot>>,
+    bg_status: Arc<Mutex<BgStatus>>,
     cpu_sampler: CpuSampler,
 
     docks: Vec<DockWindow>,
@@ -98,9 +119,9 @@ pub struct AppController {
     shell_hook_msg: u32,
     items: Vec<TaskbarItem>,
     manual_hidden: bool,
-    game_frozen: bool,
+    all_hidden_idle: bool,
 
-    // Cached system state
+    // Cached UI state (read lock-free from bg_status so UI thread NEVER blocks!)
     volume_percent: i32,
     is_muted: bool,
     volume_glyph: &'static str,
@@ -115,7 +136,9 @@ pub struct AppController {
     input_devices: Vec<AudioDeviceInfo>,
     tray_apps: Vec<BackgroundTrayApp>,
     slow_tick_count: u64,
+    fast_tick_count: u64,
     anim_timer_active: bool,
+    high_res_timer_on: bool,
 
     context_menu: GlassContextMenu,
     flyout: FlyoutHost,
@@ -126,9 +149,14 @@ pub struct AppController {
 impl AppController {
     fn new() -> windows::core::Result<Self> {
         let gfx = GfxContext::new()?;
-        let cfg = config::load_or_create_config();
+        let mut cfg = config::load_or_create_config();
+        // Always replace Windows taskbar while NovaBar is running (zero double-taskbar bug!).
+        // Native Windows taskbar automatically comes back when NovaBar exits or is terminated!
+        if !cfg.hide_native_taskbar {
+            cfg.hide_native_taskbar = true;
+            let _ = config::save_config(&cfg);
+        }
         let last_startup_reg = cfg.run_at_startup;
-        // Apply startup registration asynchronously so cold boot never waits for schtasks.exe!
         let startup_flag = cfg.run_at_startup;
         std::thread::spawn(move || config::apply_startup_registry(startup_flag));
 
@@ -141,10 +169,23 @@ impl AppController {
         let shell_hook_msg = unsafe { RegisterWindowMessageW(PCWSTR(shell_msg_w.as_ptr())) };
 
         let (vol, muted) = audio::get_master_volume();
+        let initial_net = radios::query_network_info();
+        let initial_bat = radios::query_battery();
+        let bg_status = Arc::new(Mutex::new(BgStatus {
+            volume_percent: vol,
+            is_muted: muted,
+            network: initial_net.clone(),
+            battery: initial_bat.clone(),
+        }));
+
         let radios = Arc::new(Mutex::new(RadioSnapshot::default()));
         radios::refresh_radios_async(Arc::clone(&radios));
         let media_ctrl = MediaController::new();
         media_ctrl.refresh_async();
+
+        WORKER_STOP.store(false, Ordering::Relaxed);
+        WORKER_PAUSED.store(false, Ordering::Relaxed);
+        start_bg_status_worker(Arc::clone(&bg_status));
 
         let mut app = Self {
             gfx,
@@ -152,18 +193,19 @@ impl AppController {
             last_startup_reg,
             native_taskbar: NativeTaskbarService::new(),
             window_tracker: WindowTrackerService::new(),
-            fullscreen: FullscreenRulesService::new(),
+            fullscreen: FullscreenService::new(),
             tray_proxy: TrayProxyService::new(),
             genie: WindowGenieAnimator::new(),
             media_ctrl,
             radios,
+            bg_status,
             cpu_sampler: CpuSampler::new(),
             docks: Vec::new(),
             primary_hwnd: HWND::default(),
             shell_hook_msg,
             items: Vec::new(),
             manual_hidden: false,
-            game_frozen: false,
+            all_hidden_idle: false,
             volume_percent: vol,
             is_muted: muted,
             volume_glyph: volume_glyph_for(vol, muted),
@@ -171,14 +213,16 @@ impl AppController {
             brightness_supported: false,
             is_dark_mode: radios::is_windows_dark_mode(),
             is_keep_awake: false,
-            network: radios::query_network_info(),
-            battery: radios::query_battery(),
+            network: initial_net,
+            battery: initial_bat,
             metrics: SystemMetrics::default(),
             output_devices: Vec::new(),
             input_devices: Vec::new(),
             tray_apps: Vec::new(),
             slow_tick_count: 0,
+            fast_tick_count: 0,
             anim_timer_active: false,
+            high_res_timer_on: false,
             context_menu,
             flyout,
             settings,
@@ -190,11 +234,12 @@ impl AppController {
         app.window_tracker.start_hooks();
         app.window_tracker.refresh_now(&app.cfg);
         app.items = app.window_tracker.build_combined_items(&app.cfg);
+        app.fullscreen.evaluate(&app.cfg);
+        app.apply_fullscreen_visibility();
         app.apply_native_taskbar_and_work_area();
         app.render_all_docks();
         app.start_pin_watcher_thread();
 
-        // Skip blocking DDC/CI I2C probe on cold startup (~400ms saved!) — brightness is queried on demand when Control Center opens
         win32::trim_working_set();
         Ok(app)
     }
@@ -235,17 +280,16 @@ impl AppController {
     }
 
     fn rebuild_docks(&mut self) {
+        self.set_anim_timer(false);
         if !self.primary_hwnd.is_invalid() {
             unsafe {
                 let _ = DeregisterShellHookWindow(self.primary_hwnd);
                 let _ = UnregisterHotKey(self.primary_hwnd, HK_TOGGLE_BAR);
                 let _ = UnregisterHotKey(self.primary_hwnd, HK_OPEN_SETTINGS);
-                let _ = UnregisterHotKey(self.primary_hwnd, HK_RESTORE_TASKBAR);
-                let _ = KillTimer(self.primary_hwnd, TIMER_ANIM);
+                let _ = UnregisterHotKey(self.primary_hwnd, HK_EXIT_RESTORE);
                 let _ = KillTimer(self.primary_hwnd, TIMER_FAST);
                 let _ = KillTimer(self.primary_hwnd, TIMER_SLOW);
             }
-            self.anim_timer_active = false;
         }
         self.docks.clear();
         self.primary_hwnd = HWND::default();
@@ -280,10 +324,25 @@ impl AppController {
         if !self.primary_hwnd.is_invalid() {
             unsafe {
                 let _ = RegisterShellHookWindow(self.primary_hwnd);
-                let _ = RegisterHotKey(self.primary_hwnd, HK_TOGGLE_BAR, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 'B' as u32);
-                let _ = RegisterHotKey(self.primary_hwnd, HK_OPEN_SETTINGS, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 'N' as u32);
-                let _ = RegisterHotKey(self.primary_hwnd, HK_RESTORE_TASKBAR, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0), 'T' as u32);
-                let _ = SetTimer(self.primary_hwnd, TIMER_FAST, 180, None);
+                let _ = RegisterHotKey(
+                    self.primary_hwnd,
+                    HK_TOGGLE_BAR,
+                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+                    'B' as u32,
+                );
+                let _ = RegisterHotKey(
+                    self.primary_hwnd,
+                    HK_OPEN_SETTINGS,
+                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+                    'N' as u32,
+                );
+                let _ = RegisterHotKey(
+                    self.primary_hwnd,
+                    HK_EXIT_RESTORE,
+                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
+                    'T' as u32,
+                );
+                let _ = SetTimer(self.primary_hwnd, TIMER_FAST, 120, None);
                 let _ = SetTimer(self.primary_hwnd, TIMER_SLOW, 1000, None);
             }
         }
@@ -291,18 +350,79 @@ impl AppController {
 
     fn apply_native_taskbar_and_work_area(&mut self) {
         let covered: Vec<String> = self.docks.iter().map(|d| d.monitor.device_name.clone()).collect();
-        self.native_taskbar.set_native_taskbar_hidden(self.cfg.hide_native_taskbar, &covered);
+        // Always keep Windows taskbar hidden while NovaBar is active
+        self.native_taskbar.set_native_taskbar_hidden(true, &covered);
 
-        let primary_scale = self
-            .docks
-            .iter()
-            .find(|d| d.monitor.is_primary)
-            .map(|d| d.monitor.dpi_scale)
-            .unwrap_or(1.0);
-        let reserve = self.cfg.reserve_screen_space && !self.cfg.auto_hide && !self.manual_hidden && !self.fullscreen.should_hide;
-        let v_margin = if self.cfg.width_mode == BarWidthMode::FullWidth { 0.0 } else { self.cfg.vertical_margin };
+        let primary_dock = self.docks.iter().find(|d| d.monitor.is_primary);
+        let primary_scale = primary_dock.map(|d| d.monitor.dpi_scale).unwrap_or(1.0);
+        let primary_fs = primary_dock
+            .map(|d| self.fullscreen.is_monitor_fullscreen(&d.monitor.device_name))
+            .unwrap_or(false);
+        let reserve = self.cfg.reserve_screen_space
+            && !self.cfg.auto_hide
+            && !self.manual_hidden
+            && !primary_fs;
+        let v_margin = if self.cfg.width_mode == BarWidthMode::FullWidth {
+            0.0
+        } else {
+            self.cfg.vertical_margin
+        };
         let reserve_px = ((self.cfg.bar_height + v_margin) * primary_scale as f64).round() as i32;
-        self.native_taskbar.update_primary_work_area(reserve, self.cfg.position, reserve_px);
+        self.native_taskbar
+            .update_primary_work_area(reserve, self.cfg.position, reserve_px);
+    }
+
+    fn apply_fullscreen_visibility(&mut self) {
+        let mut any_newly_hidden = false;
+        let mut all_hidden = !self.docks.is_empty();
+        for d in &mut self.docks {
+            let hide = self.manual_hidden || self.fullscreen.is_monitor_fullscreen(&d.monitor.device_name);
+            if hide && !d.hidden_by_rule {
+                any_newly_hidden = true;
+            }
+            d.set_hidden_by_rule(hide);
+            if !hide {
+                all_hidden = false;
+            }
+        }
+
+        if any_newly_hidden {
+            self.flyout.destroy_immediately();
+            self.context_menu.destroy_immediately();
+        }
+
+        // Automatically pause background status polling if all docks are hidden behind fullscreen
+        if all_hidden != self.all_hidden_idle {
+            self.all_hidden_idle = all_hidden;
+            WORKER_PAUSED.store(all_hidden, Ordering::Relaxed);
+            self.native_taskbar.set_paused(all_hidden);
+            self.window_tracker.paused = all_hidden;
+            if !all_hidden {
+                self.window_tracker.refresh_now(&self.cfg);
+                self.items = self.window_tracker.build_combined_items(&self.cfg);
+                self.render_all_docks();
+            }
+        }
+    }
+
+    fn sync_from_bg_status(&mut self) -> bool {
+        let Ok(g) = self.bg_status.try_lock() else {
+            return false;
+        };
+        let changed = g.volume_percent != self.volume_percent
+            || g.is_muted != self.is_muted
+            || g.network.glyph != self.network.glyph
+            || g.network.is_online != self.network.is_online
+            || g.battery.percent != self.battery.percent
+            || g.battery.has_battery != self.battery.has_battery;
+        if changed {
+            self.volume_percent = g.volume_percent;
+            self.is_muted = g.is_muted;
+            self.volume_glyph = volume_glyph_for(g.volume_percent, g.is_muted);
+            self.network = g.network.clone();
+            self.battery = g.battery.clone();
+        }
+        changed
     }
 
     fn status_snapshot(&self) -> DockStatusSnapshot {
@@ -358,30 +478,59 @@ impl AppController {
         }
     }
 
+    /// Enables 1ms high-resolution multimedia timer + 8ms (~120 FPS) tick ONLY during active animations!
+    /// Immediately releases `timeEndPeriod(1)` when idle -> 0.00% idle CPU & buttery 120 FPS animations!
+    fn set_anim_timer(&mut self, enable: bool) {
+        if enable == self.anim_timer_active {
+            return;
+        }
+        if enable {
+            if !self.primary_hwnd.is_invalid() {
+                unsafe {
+                    if !self.high_res_timer_on {
+                        timeBeginPeriod(1);
+                        self.high_res_timer_on = true;
+                    }
+                    let _ = SetTimer(self.primary_hwnd, TIMER_ANIM, 8, None);
+                }
+                self.anim_timer_active = true;
+            }
+        } else {
+            unsafe {
+                if !self.primary_hwnd.is_invalid() {
+                    let _ = KillTimer(self.primary_hwnd, TIMER_ANIM);
+                }
+                if self.high_res_timer_on {
+                    timeEndPeriod(1);
+                    self.high_res_timer_on = false;
+                }
+            }
+            self.anim_timer_active = false;
+        }
+    }
+
     fn ensure_anim_timer(&mut self) {
         let needed = self.genie.is_animating()
             || self.context_menu.needs_animation()
             || self.flyout.needs_animation()
             || self.docks.iter().any(|d| d.needs_animation());
-        if needed && !self.anim_timer_active && !self.primary_hwnd.is_invalid() {
-            unsafe { let _ = SetTimer(self.primary_hwnd, TIMER_ANIM, 16, None); }
-            self.anim_timer_active = true;
-        } else if !needed && self.anim_timer_active && !self.primary_hwnd.is_invalid() {
-            unsafe { let _ = KillTimer(self.primary_hwnd, TIMER_ANIM); }
-            self.anim_timer_active = false;
-        }
+        self.set_anim_timer(needed);
     }
 
     fn save_config_and_apply(&mut self, rebuild_monitors: bool) {
+        self.cfg.hide_native_taskbar = true;
         if self.last_startup_reg != self.cfg.run_at_startup {
-            config::apply_startup_registry(self.cfg.run_at_startup);
-            self.last_startup_reg = self.cfg.run_at_startup;
+            let flag = self.cfg.run_at_startup;
+            std::thread::spawn(move || config::apply_startup_registry(flag));
+            self.last_startup_reg = flag;
         }
         let _ = config::save_config(&self.cfg);
         if rebuild_monitors {
             self.rebuild_docks();
         }
         self.items = self.window_tracker.build_combined_items(&self.cfg);
+        self.fullscreen.evaluate(&self.cfg);
+        self.apply_fullscreen_visibility();
         self.apply_native_taskbar_and_work_area();
         self.render_all_docks();
         if self.flyout.is_open() {
@@ -403,7 +552,6 @@ impl AppController {
         }
         self.context_menu.destroy_immediately();
 
-        // Refresh on-demand data right before opening
         match kind {
             FlyoutKind::ControlCenter => {
                 radios::refresh_radios_async(Arc::clone(&self.radios));
@@ -488,6 +636,9 @@ impl AppController {
             if d.update_auto_hide(&self.cfg, any_open) {
                 dock_changed = true;
             }
+            if d.step_micro_animations(&self.items) {
+                dock_changed = true;
+            }
         }
         if dock_changed {
             self.render_all_docks();
@@ -496,7 +647,18 @@ impl AppController {
     }
 
     fn on_timer_fast(&mut self) {
-        if !self.game_frozen {
+        self.fast_tick_count += 1;
+
+        // Instant fullscreen reaction happens via WindowTrackerService::take_dirty() below;
+        // 600ms backstop catches borderless window resize transitions with near-zero idle CPU!
+        if self.fast_tick_count % 5 == 0 {
+            if self.fullscreen.evaluate(&self.cfg) {
+                self.apply_fullscreen_visibility();
+                self.apply_native_taskbar_and_work_area();
+            }
+        }
+
+        if !self.all_hidden_idle {
             self.native_taskbar.enforce_hidden_if_needed();
         }
 
@@ -509,13 +671,18 @@ impl AppController {
         }
 
         let mut need_dock_redraw = false;
-        if !self.game_frozen && WindowTrackerService::take_dirty() {
+        if !self.all_hidden_idle && WindowTrackerService::take_dirty() {
+            // Also re-check fullscreen instantaneously on window activation / foreground switch!
+            if self.fullscreen.evaluate(&self.cfg) {
+                self.apply_fullscreen_visibility();
+                self.apply_native_taskbar_and_work_area();
+            }
             self.window_tracker.refresh_now(&self.cfg);
             self.items = self.window_tracker.build_combined_items(&self.cfg);
             need_dock_redraw = true;
         }
 
-        if !self.game_frozen {
+        if !self.all_hidden_idle {
             let any_open = self.has_any_flyout_open();
             for d in &mut self.docks {
                 if d.update_auto_hide(&self.cfg, any_open) {
@@ -536,45 +703,24 @@ impl AppController {
             win32::trim_working_set();
         }
         if self.slow_tick_count == 6 {
-            // Re-broadcast TaskbarCreated once after logon boot finishes so late-starting tray apps register cleanly
             self.tray_proxy.rebroadcast_taskbar_created();
         }
 
-        // Evaluate fullscreen & Zero-Overhead Game Freeze Mode
-        if self.fullscreen.evaluate(&self.cfg) {
-            let hide = self.fullscreen.should_hide || self.manual_hidden;
-            for d in &mut self.docks {
-                d.set_hidden_by_rule(hide);
-            }
-            let freeze = self.fullscreen.should_hide && self.cfg.enable_game_freeze_mode;
-            self.set_game_freeze(freeze);
-            if hide {
-                self.flyout.destroy_immediately();
-                self.context_menu.destroy_immediately();
-            }
-        }
-
-        if self.game_frozen {
+        if self.all_hidden_idle {
             return;
         }
 
-        // Volume sync every 2s
-        if self.slow_tick_count % 2 == 0 {
-            let (v, m) = audio::get_master_volume();
-            self.volume_percent = v;
-            self.is_muted = m;
-            self.volume_glyph = volume_glyph_for(v, m);
-        }
+        // Pull background worker thread values with ZERO UI-thread blocking!
+        let status_changed = self.sync_from_bg_status();
 
-        // Media & Hardware sync every 3s / 6s
-        if self.slow_tick_count % 3 == 0 && (self.cfg.show_floating_media_panel || self.flyout.is_kind_open(FlyoutKind::ControlCenter)) {
+        // Media sync every 3s (async background thread)
+        if self.slow_tick_count % 3 == 0
+            && (self.cfg.show_floating_media_panel || self.flyout.is_kind_open(FlyoutKind::ControlCenter))
+        {
             self.media_ctrl.refresh_async();
         }
-        if self.slow_tick_count % 6 == 0 {
-            self.battery = radios::query_battery();
-            self.network = radios::query_network_info();
-        }
-        // Safety window refresh every 15s
+
+        // Safety window sync every 15s
         if self.slow_tick_count % 15 == 0 {
             self.window_tracker.refresh_now(&self.cfg);
             self.items = self.window_tracker.build_combined_items(&self.cfg);
@@ -589,22 +735,14 @@ impl AppController {
         } else if self.flyout.is_kind_open(FlyoutKind::Calendar) || timer_ticked {
             let data = self.flyout_data();
             self.flyout.render(&self.gfx, &self.cfg, &data);
+        } else if status_changed && self.flyout.is_open() {
+            let data = self.flyout_data();
+            self.flyout.render(&self.gfx, &self.cfg, &data);
         }
 
-        // Keep dock clock crisp
-        self.render_all_docks();
-    }
-
-    fn set_game_freeze(&mut self, freeze: bool) {
-        if self.game_frozen == freeze {
-            return;
-        }
-        self.game_frozen = freeze;
-        self.native_taskbar.set_paused(freeze);
-        self.window_tracker.paused = freeze;
-        if !freeze {
-            self.window_tracker.refresh_now(&self.cfg);
-            self.items = self.window_tracker.build_combined_items(&self.cfg);
+        // Refresh dock clock & status (only redraw visible non-hidden docks!)
+        let any_revealed = self.docks.iter().any(|d| !d.hidden_by_rule && d.reveal_progress > 0.02);
+        if any_revealed || status_changed {
             self.render_all_docks();
         }
     }
@@ -614,7 +752,6 @@ impl AppController {
             return;
         };
         if let Some((DockAction::TaskItem(idx), _)) = self.docks[dock_idx].hit_test_px(x_px, y_px) {
-            // Defer click until WM_LBUTTONUP so horizontal dragging smoothly reorders dock icons!
             self.drag = Some(DockDragState {
                 dock_hwnd,
                 item_idx: idx,
@@ -623,7 +760,9 @@ impl AppController {
                 is_dragging: false,
                 reordered: false,
             });
-            unsafe { let _ = SetCapture(dock_hwnd); }
+            unsafe {
+                let _ = SetCapture(dock_hwnd);
+            }
             return;
         }
         self.on_dock_click(dock_hwnd, x_px, y_px, 0);
@@ -650,7 +789,6 @@ impl AppController {
 
         if dr.is_dragging {
             let cur_x_dip = x_px as f32 / scale;
-            // Find which TaskItem slot midpoint the cursor has crossed
             let mut target_idx = dr.item_idx;
             for hit in &dock.hit_regions {
                 if let DockAction::TaskItem(idx) = hit.action {
@@ -671,7 +809,6 @@ impl AppController {
                 dr.item_idx = target_idx;
                 dr.reordered = true;
 
-                // Persist new visual order into custom_item_order & sync pinned_apps order
                 self.cfg.custom_item_order = self.items.iter().map(|it| it.key.clone()).collect();
                 let order_keys: Vec<String> = self.cfg.custom_item_order.clone();
                 self.cfg.pinned_apps.sort_by_key(|p| {
@@ -695,7 +832,9 @@ impl AppController {
         let Some(dr) = self.drag.take() else {
             return;
         };
-        unsafe { let _ = ReleaseCapture(); }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
 
         if dr.is_dragging {
             if dr.reordered {
@@ -713,7 +852,6 @@ impl AppController {
         };
         let hit = self.docks[dock_idx].hit_test_px(x_px, y_px);
 
-        // Right-click on empty dock space -> dock quick menu
         if button == 2 && hit.is_none() {
             let pt = win32::get_cursor_pos();
             let items = vec![
@@ -724,7 +862,6 @@ impl AppController {
                     ContextMenuAction::ToggleAutoHide,
                 ),
                 ContextMenuItem::separator(),
-                ContextMenuItem::item("Windows Görev Çubuğunu Geri Getir", "\u{E777}", ContextMenuAction::RestoreWindowsTaskbar),
                 ContextMenuItem::danger("NovaBar'dan Çık", "\u{E7E8}", ContextMenuAction::ExitApp),
             ];
             self.context_menu.open(&self.gfx, &self.cfg, pt.x, pt.y, items);
@@ -798,7 +935,6 @@ impl AppController {
             DockAction::TaskItem(idx) => {
                 let Some(item) = self.items.get(idx).cloned() else { return };
                 if button == 0 {
-                    // Left click: Launch, Genie Minimize, Genie Restore, or Focus!
                     if let Some(hwnd) = item.primary_hwnd() {
                         if WindowTrackerService::is_window_currently_foreground(hwnd) {
                             self.genie.play_minimize(&self.gfx, &self.cfg, hwnd, &dock_dev, center_x, center_y);
@@ -817,7 +953,6 @@ impl AppController {
                 } else if button == 1 && self.cfg.middle_click_opens_new_instance {
                     win32::shell_execute(&item.executable_path, &item.arguments, &item.working_directory);
                 } else if button == 2 {
-                    // Right-click -> Click-Swallowing Liquid Glass Context Menu (dock stays open!)
                     self.flyout.destroy_immediately();
                     let mut menu = Vec::new();
                     if let Some(hwnd) = item.primary_hwnd() {
@@ -946,12 +1081,9 @@ impl AppController {
                 self.cfg.auto_hide = !self.cfg.auto_hide;
                 self.save_config_and_apply(false);
             }
-            ContextMenuAction::RestoreWindowsTaskbar => {
-                self.cfg.hide_native_taskbar = false;
-                self.native_taskbar.restore_windows_taskbar();
-                let _ = config::save_config(&self.cfg);
-            }
             ContextMenuAction::ExitApp => {
+                self.set_anim_timer(false);
+                WORKER_STOP.store(true, Ordering::Relaxed);
                 self.native_taskbar.restore_windows_taskbar();
                 unsafe { PostQuitMessage(0); }
             }
@@ -1149,13 +1281,11 @@ impl AppController {
         if let Some(FlyoutAction::TrayApp(idx)) = self.flyout.on_right_click(x_px, y_px) {
             if let Some(app) = self.tray_apps.get(idx).cloned() {
                 self.flyout.destroy_immediately();
-                // Prefer the application's OWN NATIVE right-click tray menu via TrayProxyService!
                 if let Some(ref native) = app.native_icon {
                     if TrayProxyService::send_native_right_click(native) {
                         return;
                     }
                 }
-                // Clean Liquid Glass fallback menu if the app never sent a callback message
                 let pt = win32::get_cursor_pos();
                 let menu = vec![
                     ContextMenuItem::item(format!("{} Aç", app.display_name), "\u{E8A7}", ContextMenuAction::TrayActivate(app.pid, app.executable_path.clone())),
@@ -1168,6 +1298,46 @@ impl AppController {
             }
         }
     }
+}
+
+impl Drop for AppController {
+    fn drop(&mut self) {
+        self.set_anim_timer(false);
+        WORKER_STOP.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Dedicated background worker thread: polls CoreAudio, Network, Battery completely off the UI thread!
+fn start_bg_status_worker(shared: Arc<Mutex<BgStatus>>) {
+    std::thread::spawn(move || {
+        let mut tick = 0u64;
+        while !WORKER_STOP.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if WORKER_STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            if WORKER_PAUSED.load(Ordering::Relaxed) {
+                continue;
+            }
+            tick += 1;
+            let (vol, muted) = audio::get_master_volume();
+            let (net, bat) = if tick % 4 == 0 {
+                (Some(radios::query_network_info()), Some(radios::query_battery()))
+            } else {
+                (None, None)
+            };
+            if let Ok(mut g) = shared.lock() {
+                g.volume_percent = vol;
+                g.is_muted = muted;
+                if let Some(n) = net {
+                    g.network = n;
+                }
+                if let Some(b) = bat {
+                    g.battery = b;
+                }
+            }
+        }
+    });
 }
 
 fn volume_glyph_for(vol: i32, muted: bool) -> &'static str {
@@ -1200,7 +1370,6 @@ pub fn run() {
         }
     }
 
-    // Cleanly drop AppController so NativeTaskbarService & TrayProxyService restore everything!
     APP.with(|cell| {
         let _ = cell.borrow_mut().take();
     });
@@ -1223,6 +1392,8 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_DISPLAYCHANGE => {
             with_app(|app| {
                 app.rebuild_docks();
+                app.fullscreen.evaluate(&app.cfg);
+                app.apply_fullscreen_visibility();
                 app.apply_native_taskbar_and_work_area();
                 app.render_all_docks();
             });
@@ -1233,16 +1404,15 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             with_app(|app| match id {
                 HK_TOGGLE_BAR => {
                     app.manual_hidden = !app.manual_hidden;
-                    for d in &mut app.docks {
-                        d.set_hidden_by_rule(app.manual_hidden);
-                    }
+                    app.apply_fullscreen_visibility();
                     app.apply_native_taskbar_and_work_area();
                 }
                 HK_OPEN_SETTINGS => app.settings.open(&app.gfx, &app.cfg),
-                HK_RESTORE_TASKBAR => {
-                    app.cfg.hide_native_taskbar = false;
+                HK_EXIT_RESTORE => {
+                    app.set_anim_timer(false);
+                    WORKER_STOP.store(true, Ordering::Relaxed);
                     app.native_taskbar.restore_windows_taskbar();
-                    let _ = config::save_config(&app.cfg);
+                    PostQuitMessage(0);
                 }
                 _ => {}
             });
@@ -1261,13 +1431,13 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_MOUSEMOVE => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
-            let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
-                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
                 hwndTrack: hwnd,
                 dwHoverTime: 0,
             };
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+            let _ = TrackMouseEvent(&mut tme);
             with_app(|app| {
                 if app.on_dock_drag_move(hwnd, x) {
                     return;
@@ -1278,12 +1448,15 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     let next = d.hit_test_px(x, y).map(|(a, _)| a);
                     if next != d.hover_action {
                         d.hover_action = next;
+                        d.last_anim_tick = std::time::Instant::now();
                         changed = true;
                     }
+                    // Instant 0ms reveal when mouse touches the centered iPhone Home Indicator pill!
                     if app.cfg.auto_hide && !d.target_revealed {
-                        if d.update_auto_hide(&app.cfg, any) {
-                            changed = true;
-                        }
+                        d.set_revealed(true);
+                        changed = true;
+                    } else if app.cfg.auto_hide && d.update_auto_hide(&app.cfg, any) {
+                        changed = true;
                     }
                 }
                 if changed {
@@ -1298,7 +1471,9 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 if let Some(d) = app.docks.iter_mut().find(|d| d.hwnd == hwnd) {
                     if d.hover_action.is_some() {
                         d.hover_action = None;
+                        d.last_anim_tick = std::time::Instant::now();
                         app.render_all_docks();
+                        app.ensure_anim_timer();
                     }
                 }
             });
@@ -1354,7 +1529,6 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             return LRESULT(0);
         }
         _ => {
-            // Check RegisterShellHookWindow message
             let handled = with_app(|app| {
                 if msg == app.shell_hook_msg {
                     let code = wparam.0 as u32;
@@ -1389,7 +1563,6 @@ unsafe extern "system" fn ctx_backdrop_proc(hwnd: HWND, msg: u32, wparam: WPARAM
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            // Swallows the first outside click completely and smoothly closes the Liquid Glass context menu!
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                 with_app(|app| {
                     app.context_menu.begin_close();
@@ -1514,12 +1687,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 let y = hiword_i16(lparam);
                 with_app(|app| {
                     let prev_all_mons = app.cfg.show_on_all_monitors;
-                    let (changed, restore_req) = app.settings.on_mouse_down(x, y, &app.gfx, &mut app.cfg);
-                    if restore_req {
-                        app.cfg.hide_native_taskbar = false;
-                        app.native_taskbar.restore_windows_taskbar();
-                        let _ = config::save_config(&app.cfg);
-                    } else if changed {
+                    if app.settings.on_mouse_down(x, y, &app.gfx, &mut app.cfg) {
                         let rebuild = prev_all_mons != app.cfg.show_on_all_monitors;
                         app.save_config_and_apply(rebuild);
                     }
@@ -1539,7 +1707,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 with_app(|app| app.settings.on_mouse_wheel(delta, &app.gfx, &app.cfg));
                 return LRESULT(0);
             }
-            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            WM_CLOSE => {
                 with_app(|app| app.settings.close());
                 return LRESULT(0);
             }

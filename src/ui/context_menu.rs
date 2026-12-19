@@ -31,7 +31,6 @@ pub enum ContextMenuAction {
     CloseWindow(isize),
     OpenSettings,
     ToggleAutoHide,
-    RestoreWindowsTaskbar,
     ExitApp,
     TrayActivate(u32, String),
     TrayOpenFolder(String),
