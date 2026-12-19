@@ -910,7 +910,7 @@ impl SettingsWindow {
         let (title, subtitle) = match self.active_tab {
             SettingsTab::General => ("Genel", "Dock konumu, otomatik gizleme ve temel davranışlar"),
             SettingsTab::Appearance => ("Görünüm", "Dock teması, cam efekti ve saat biçimi"),
-            SettingsTab::ControlCenter => ("Kontrol Merkezi", "iOS panel modülleri ve dock simgeleri"),
+            SettingsTab::ControlCenter => ("Kontrol Merkezi", "Kontrol paneli modülleri ve dock simgeleri"),
             SettingsTab::System => ("Sistem", "Kısayollar ve varsayılan ayarlar"),
         };
         draw_text(&dc, gfx, title, RectF::new(cx, outer.y + 18.0, cw_full - 80.0, 26.0), mp.text.scale_alpha(tab_op), &mp.font, 18.5, Weight::Bold, HAlign::Left, VAlign::Center, false);
@@ -1169,7 +1169,7 @@ impl SettingsWindow {
         w: f32,
         op: f32,
     ) {
-        self.draw_section_label(dc, gfx, mp, x, y, w, "iOS KONTROL MERKEZİ MODÜLLERİ", op);
+        self.draw_section_label(dc, gfx, mp, x, y, w, "KONTROL MERKEZİ MODÜLLERİ", op);
         draw_matte_group_card(dc, RectF::new(x, *y, w, 50.0 * 6.0), mp, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Wi-Fi ve Bluetooth Kartları", "Hızlı kablosuz bağlantı kontrolleri", "CcShowConnectivity", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, "Hızlı Eylemler", "Koyu Tema, Uyanık Tut, Ekran Al, Kilitle", "CcShowQuickActions", true, op);
@@ -1184,7 +1184,7 @@ impl SettingsWindow {
             (widget_ids::SYSTEM_TRAY, "Arka Plan Uygulamaları (^)", "Gizli sistem tepsisi simgeleri"),
             (widget_ids::SYSTEM_VOLUME, "Ses Simgesi", "Hızlı ses ve çıkış/giriş cihaz seçimi"),
             (widget_ids::NETWORK_STATUS, "Ağ Simgesi", "Ethernet ve Wi-Fi durum paneli"),
-            (widget_ids::CONTROL_CENTER, "Kontrol Merkezi Simgesi", "iOS tarzı kontrol paneli"),
+            (widget_ids::CONTROL_CENTER, "Kontrol Merkezi Simgesi", "Hızlı sistem kontrol paneli"),
             (widget_ids::CLOCK, "Saat ve Takvim", "Saat, Türkçe takvim ve Pomodoro"),
             (widget_ids::SHOW_DESKTOP, "Masaüstünü Göster", "Sağ kenardaki ince masaüstü çubuğu"),
         ];

@@ -2,7 +2,7 @@
 name = "NovaBar"
 version = "2.4.0"
 edition = "2021"
-description = "Ultra-lightweight native Rust Liquid Glass Dock & iOS Control Center for Windows 10/11"
+description = "Ultra-lightweight native Rust Liquid Glass Dock & Control Center for Windows 10/11"
 
 [[bin]]
 name = "NovaBar"

@@ -394,7 +394,7 @@ impl TaskbarConfig {
             WidgetConfig { id: widget_ids::SYSTEM_VOLUME.into(), display_name: "Ses Kontrolü".into(), zone: TaskbarZone::Right, order: 1, is_enabled: true, scale: 1.0 },
             WidgetConfig { id: widget_ids::NETWORK_STATUS.into(), display_name: "Ağ Durumu".into(), zone: TaskbarZone::Right, order: 2, is_enabled: true, scale: 1.0 },
             WidgetConfig { id: widget_ids::BATTERY_STATUS.into(), display_name: "Pil Durumu".into(), zone: TaskbarZone::Right, order: 3, is_enabled: true, scale: 1.0 },
-            WidgetConfig { id: widget_ids::CONTROL_CENTER.into(), display_name: "Kontrol Merkezi (iOS Panel)".into(), zone: TaskbarZone::Right, order: 4, is_enabled: true, scale: 1.0 },
+            WidgetConfig { id: widget_ids::CONTROL_CENTER.into(), display_name: "Kontrol Merkezi".into(), zone: TaskbarZone::Right, order: 4, is_enabled: true, scale: 1.0 },
             WidgetConfig { id: widget_ids::CLOCK.into(), display_name: "Saat ve Tarih".into(), zone: TaskbarZone::Right, order: 5, is_enabled: true, scale: 1.0 },
             WidgetConfig { id: widget_ids::SETTINGS_BUTTON.into(), display_name: "Ayarlar Butonu".into(), zone: TaskbarZone::Right, order: 6, is_enabled: true, scale: 1.0 },
             WidgetConfig { id: widget_ids::SHOW_DESKTOP.into(), display_name: "Masaüstünü Göster".into(), zone: TaskbarZone::Right, order: 7, is_enabled: true, scale: 1.0 },

@@ -1,62 +1,46 @@
-# NovaBar (Rust v2.3)
+# NovaBar (v2.4)
 
-Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition** ile sıfırdan yazılmış, ultra hafif (**~15 MB RAM**, **~%0.03 boşta CPU**, **<1 MB tek parça `.exe`**, sıfır .NET bağımlılığı), 120 FPS akıcı animasyonlu **Liquid Glass & Soft Dark Dock + iOS Kontrol Merkezi** uygulaması.
+Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition** ile geliştirilmiş, ultra hafif (**~14 MB RAM**, **~%0.03 boşta CPU**, **~1 MB tek parça `.exe`**, sıfır .NET bağımlılığı), 120 FPS akıcı animasyonlu ve GPU hareket bulanıklığına sahip **Liquid Glass & Soft Dark Dock + Kontrol Merkezi** uygulaması.
 
 ---
 
-## İndirme ve Kurulum (PowerShell veya .NET Gerekmez!)
+## İndirme ve Kurulum (PowerShell veya .NET Gerekmez)
 
 1. **[GitHub Releases sayfasına](https://github.com/HuzeyfeBerkez/NovaBar/releases/latest)** gidin.
-2. **`NovaBar-v2.3.0-win-x64.exe`** dosyasını indirin *(sadece **~948 KB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
-3. İndirdiğiniz `NovaBar-v2.3.0-win-x64.exe` dosyasına **sağ tıklayıp → "Yönetici olarak çalıştır"** seçeneğini seçin.
+2. **`NovaBar-v2.4.0-win-x64.exe`** dosyasını indirin *(sadece **~1 MB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
+3. İndirdiğiniz dosyaya **sağ tıklayıp → "Yönetici olarak çalıştır"** seçeneğini seçin.
    - *Neden yönetici olarak?* Yönetici izinli çalışan oyun ve uygulamalarda pencere küçültme/odaklama, tam ekran algılama ve arka plan tepsi menülerinin eksiksiz çalışması için önerilir.
 4. **Windows SmartScreen uyarısı çıkarsa:**
-   - Açık kaynaklı ve imzasız yeni bir uygulama olduğu için Windows *"Windows kişisel bilgisayarınızı korudu"* uyarısı gösterebilir.
-   - **"Ek bilgi"** yazısına tıklayın → **"Yine de çalıştır"** butonuna basın.
-
----
-
-## Rust v2.0 Performans Kazanımları
-
-| Metrik | Eski C# / WPF (v1.1) | Yeni Native Rust (v2.0) |
-|---|---|---|
-| Bağımsız EXE Boyutu | 74.4 MB | **0.84 MB (90x daha küçük)** |
-| Çalışma Belleği (Working Set RAM) | ~165 MB | **~13 MB (12x daha az)** |
-| Boşta CPU Kullanımı | %0.04 | **%0.00** |
-| Çöp Toplayıcı (GC) Takılması | Var | **Yok (0 GC, 0 JIT)** |
-| Ek Kurulum (.NET Runtime) | Gerekli / 74 MB paket | **Hiçbir şey gerekmez** |
+   - Açık kaynaklı ve imzasız bir uygulama olduğu için Windows *"Windows kişisel bilgisayarınızı korudu"* uyarısı gösterebilir.
+   - **"Ek bilgi"** → **"Yine de çalıştır"** adımlarını izleyin.
 
 ---
 
 ## Öne Çıkan Özellikler
 
-- **Subtle Liquid Glass Dock & Çoklu Monitör:** Yumuşak cam yansıması, çoklu monitör desteği, 3 bölgeli (Sol / Orta / Sağ) özelleştirilebilir modül düzeni ve 7 hazır tema.
-- **iPhone Alt Çizgi Otomatik Gizleme:** Dock gizlendiğinde ekranın tam alt ortasında ince iPhone çizgisi kalır; fare yalnızca o çizgiye geldiğinde açılır (sol alttaki uygulama menülerini engellemez).
-- **Ayrı Yüzen Sağ Medya Paneli:** Spotify, YouTube ve tarayıcı medyalarını albüm kapağıyla birlikte dock'un sağında ayrı cam panelde gösterir (WinRT SMTC).
-- **Özelleştirilebilir iOS Kontrol Merkezi:** Wi-Fi & Bluetooth WinRT aç/kapat, Koyu Tema, Uyanık Tut, Ekran Alıntısı, Kilitle, Görev Yöneticisi, DDC/CI monitör parlaklığı, ses, medya ve canlı CPU/RAM göstergeleri.
-- **Akordeon Ses Paneli:** Çıkış (hoparlör/kulaklık) ve giriş (mikrofon) cihazları için animasyonlu açılır-kapanır kategoriler ve tek tıkla varsayılan aygıt değiştirme (`IPolicyConfig` COM).
-- **Wi-Fi & Ethernet Ağ Paneli:** Ethernet bağlantı hızı ve IP bilgisi + Wi-Fi adaptörü kontrolü.
-- **Kapsamlı Saat, Takvim, Pomodoro & Kronometre:** Canlı saniyeli saat, hafta/yılın günü rozeti, aylık Türkçe takvim ve yerleşik 5/15/25 dk Pomodoro + kronometre.
-- **Arka Plan Uygulamaları (`^`) & Yerel Sağ Tık Menüleri:** `Shell_TrayWnd` proxy ile Discord, Steam, NVIDIA, Wallpaper Engine vb. uygulamaların kendi orijinal sağ tık menülerini açar.
-- **Süpürge (Genie) Pencere Animasyonu:** Pencere küçültme ve büyütmede 22 dilimli akıcı macOS süpürge efekti (gerçek pencere konumlarına dokunmaz).
-- **Windows ile Birebir Monitör Bazlı Tam Ekran Algılama:** Çerçevesiz tam ekran (Borderless) oyunlar, DirectX/Vulkan oyunlar ve F11 tam ekran videolarda yalnızca ilgili monitördeki dock otomatik gizlenir; normal büyütülmüş pencerelerde asla yanlış gizlenmez.
-- **Otomatik Görev Çubuğu Koruması (Watchdog):** NovaBar kapandığında veya Görev Yöneticisi'nden zorla sonlandırılsa bile Windows'un kendi görev çubuğu anında otomatik olarak geri gelir.
-- **Sürükle-Bırak Sıralama & 120 FPS GPU Motoru:** Dock simgelerini sürükleyip bırakarak serbestçe sıralayın; GPU önbellekli simge/kapak render motoru ve yüksek çözünürlüklü animasyon zamanlayıcısıyla akıcı geçişler.
-- **Gecikmesiz Anında Açılış:** Windows Görev Zamanlayıcı (`AtLogOn`) ile bilgisayar açıldığı anda gecikmesiz başlar.
-- **Otomatik Windows Sabitleme Senkronizasyonu:** Windows görev çubuğuna sabitlediğiniz tüm uygulamalar (Dosya Gezgini dahil) otomatik eşitlenir.
-- **Obsidian Mat Ayarlar Penceresi:** Siyah–koyu gri yumuşak mat gradyan, sol kenar çubuğu, modern pill anahtarlar ve ince modern kaydırma çubuğu.
+- **Liquid Glass & Soft Dark Dock:** Çoklu monitör desteği, cam yansıma veya siyah–kömür gri mat gradyan tema, sürükle-bırak simge sıralama ve GPU hareket bulanıklığı (Motion Blur).
+- **Alt Çizgi ile Otomatik Gizleme:** Dock gizlendiğinde ekranın alt ortasında ince bir çizgi kalır; fare yalnızca o çizgiye geldiğinde açılır.
+- **Canlı Pencere Önizleme:** Dock'taki açık bir uygulamanın üzerine gelince DWM üzerinden gerçek zamanlı canlı pencere önizleme kartı açılır.
+- **Yüzen Sağ Medya Paneli:** Albüm kapağından otomatik renk çeken arka plan ışıltısı, minimal canlı ekolayzer ve şarkı ilerleme çubuğu (WinRT SMTC).
+- **Hızlı Arama (Spotlight — `Win + Alt + Space`):** Alt çizgiden doğan hızlı başlatıcı; uygulama arama, anlık hesap makinesi ve sistem komutları (Bluetooth, Wi-Fi, Koyu Tema, Kilitle, Uyku, Kapat, Yeniden Başlat). Tam ekran oyunlarda otomatik devre dışı kalır.
+- **Kontrol Merkezi:** Wi-Fi & Bluetooth aç/kapat, Koyu Tema, Uyanık Tut, Ekran Alıntısı, Kilitle, Görev Yöneticisi, DDC/CI monitör parlaklığı, ses, medya ve canlı CPU/RAM göstergeleri.
+- **Ses Paneli & Uygulama Ses Karıştırıcı:** Her uygulama için ayrı ses kaydırıcısı ve sessize alma, ayrıca animasyonlu Çıkış / Giriş cihazı seçimi.
+- **Ağ, Takvim & Arka Plan Uygulamaları (`^`):** Ethernet/Wi-Fi detayları, Türkçe takvim + Pomodoro/kronometre ve yerel sağ tık menülü sistem tepsisi.
+- **Süpürge (Genie) Pencere Animasyonu:** Pencere küçültme ve büyütmede 22 dilimli GPU hızlandırmalı süpürge efekti.
+- **Tam Ekran Algılama & Otomatik Koruma (Watchdog):** Çerçevesiz ve özel tam ekran oyun/videolarda yalnızca ilgili monitördeki dock gizlenir; NovaBar kapandığında Windows görev çubuğu otomatik geri gelir.
 
 ---
 
-## Acil Kurtarma & Kısayollar
+## Kısayollar
 
+- **`Win + Alt + Space`** — Hızlı Arama (Spotlight)
 - **`Ctrl + Alt + B`** — NovaBar'ı gizle / göster
 - **`Ctrl + Alt + N`** — NovaBar Ayarlarını aç
-- **`Ctrl + Alt + Shift + T`** — Acil Kurtarma: Windows'un yerel görev çubuğunu anında geri getirir
+- **`Ctrl + Alt + Shift + T`** — NovaBar'dan çık ve Windows görev çubuğuna dön
 
 ---
 
-## Kaynaktan Derleme (Geliştiriciler İçin)
+## Kaynaktan Derleme
 
 ```powershell
 cargo build --release
