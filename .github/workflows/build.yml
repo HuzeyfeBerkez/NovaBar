@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (.NET 8 win-x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore NovaBar.csproj
+
+      - name: Build (Release)
+        run: dotnet build NovaBar.csproj -c Release --no-restore
+
+      - name: Publish Lite artifact (win-x64)
+        run: |
+          dotnet publish NovaBar.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -p:PublishSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o artifacts/lite
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: NovaBar-Lite-win-x64
+          path: artifacts/lite/NovaBar.exe
+          retention-days: 14
