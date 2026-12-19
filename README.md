@@ -1,49 +1,50 @@
 # NovaBar (v2.5)
 
-Windows 10 ve Windows 11 için **%100 Native Rust + Direct2D / DirectComposition** ile geliştirilmiş, ultra hafif (**~14 MB RAM**, **~%0.03 boşta CPU**, **~1 MB tek parça `.exe`**, sıfır .NET bağımlılığı), 120 FPS akıcı animasyonlu ve GPU hareket bulanıklığına sahip **Liquid Glass & Soft Dark Dock + Kontrol Merkezi** uygulaması.
+An ultra-lightweight **100% Native Rust + Direct2D / DirectComposition** Dock, Taskbar replacement, Control Center, and Quick Launcher for Windows 10 and Windows 11 (**~14 MB RAM**, **~0.03% idle CPU**, **~1 MB standalone `.exe`**, zero .NET dependencies) featuring 120 FPS animations and GPU directional motion blur.
 
 ---
 
-## İndirme ve Kurulum (PowerShell veya .NET Gerekmez)
+## Download & Installation (No PowerShell or .NET Required)
 
-1. **[GitHub Releases sayfasına](https://github.com/HuzeyfeBerkez/NovaBar/releases/latest)** gidin.
-2. **`NovaBar-v2.5.0-win-x64.exe`** dosyasını indirin *(sadece **~1 MB**, ek hiçbir kurulum veya .NET gerektirmez — tüm Windows 10/11 64-bit bilgisayarlarda doğrudan çalışır)*.
-3. İndirdiğiniz dosyaya **sağ tıklayıp → "Yönetici olarak çalıştır"** seçeneğini seçin.
-   - *Neden yönetici olarak?* Yönetici izinli çalışan oyun ve uygulamalarda pencere küçültme/odaklama, tam ekran algılama ve arka plan tepsi menülerinin eksiksiz çalışması için önerilir.
-4. **Windows SmartScreen uyarısı çıkarsa:**
-   - Açık kaynaklı ve imzasız bir uygulama olduğu için Windows *"Windows kişisel bilgisayarınızı korudu"* uyarısı gösterebilir.
-   - **"Ek bilgi"** → **"Yine de çalıştır"** adımlarını izleyin.
-
----
-
-## Öne Çıkan Özellikler
-
-- **Liquid Glass & Soft Dark Dock:** Çoklu monitör desteği, cam yansıma veya siyah–kömür gri mat gradyan tema, sürükle-bırak simge sıralama ve GPU hareket bulanıklığı (Motion Blur).
-- **İngilizce & Türkçe Dil Desteği:** İlk kurulumda İngilizce başlar; Ayarlar → Genel üzerinden tek tıkla anında Türkçe veya İngilizce arasında geçiş yapılabilir.
-- **Alt Çizgi ile Otomatik Gizleme:** Dock gizlendiğinde ekranın alt ortasında ince bir çizgi kalır; fare yalnızca o çizgiye geldiğinde açılır.
-- **Canlı Pencere Önizleme:** Dock'taki açık bir uygulamanın üzerine gelince DWM üzerinden gerçek zamanlı canlı pencere önizleme kartı açılır.
-- **Yüzen Sağ Medya Paneli:** Albüm kapağından otomatik renk çeken arka plan ışıltısı, minimal canlı ekolayzer ve şarkı ilerleme çubuğu (WinRT SMTC).
-- **Hızlı Arama (Spotlight — `Win + Alt + Space`):** Alt çizgiden doğan hızlı başlatıcı; uygulama arama, anlık hesap makinesi ve sistem komutları (Bluetooth, Wi-Fi, Koyu Tema, Kilitle, Uyku, Kapat, Yeniden Başlat). Tam ekran oyunlarda otomatik devre dışı kalır.
-- **Kontrol Merkezi:** Wi-Fi & Bluetooth aç/kapat, Koyu Tema, Uyanık Tut, Ekran Alıntısı, Kilitle, Görev Yöneticisi, DDC/CI monitör parlaklığı, ses, medya ve canlı CPU/RAM göstergeleri.
-- **Ses Paneli & Uygulama Ses Karıştırıcı:** Her uygulama için ayrı ses kaydırıcısı ve sessize alma, ayrıca animasyonlu Çıkış / Giriş cihazı seçimi.
-- **Ağ, Takvim & Arka Plan Uygulamaları (`^`):** Ethernet/Wi-Fi detayları, Türkçe takvim + Pomodoro/kronometre ve yerel sağ tık menülü sistem tepsisi.
-- **Süpürge (Genie) Pencere Animasyonu:** Pencere küçültme ve büyütmede 22 dilimli GPU hızlandırmalı süpürge efekti.
-- **Tam Ekran Algılama & Otomatik Koruma (Watchdog):** Çerçevesiz ve özel tam ekran oyun/videolarda yalnızca ilgili monitördeki dock gizlenir; NovaBar kapandığında Windows görev çubuğu otomatik geri gelir.
+1. Go to the **[GitHub Releases page](https://github.com/HuzeyfeBerkez/NovaBar/releases/latest)**.
+2. Download **`NovaBar-v2.5.0-win-x64.exe`** *(only **~1 MB**, zero external runtimes required — runs directly on any 64-bit Windows 10/11 PC)*.
+3. **Right-click** the downloaded `.exe` and select **"Run as administrator"**.
+   - *Why run as administrator?* Ensures window focus/minimize, fullscreen detection, and native system tray context menus work seamlessly even with elevated games and apps.
+4. **If Windows SmartScreen appears:**
+   - Because NovaBar is a new unsigned open-source app, Windows may show *"Windows protected your PC"*.
+   - Click **"More info"** → **"Run anyway"**.
 
 ---
 
-## Kısayollar
+## Features
 
-- **`Win + Alt + Space`** — Hızlı Arama (Spotlight)
-- **`Ctrl + Alt + B`** — NovaBar'ı gizle / göster
-- **`Ctrl + Alt + N`** — NovaBar Ayarlarını aç
-- **`Ctrl + Alt + Shift + T`** — NovaBar'dan çık ve Windows görev çubuğuna dön
+- **Liquid Glass & Soft Dark Dock:** Multi-monitor support, translucent glass sheen or matte obsidian-charcoal gradient theme, drag-and-drop icon reordering, and GPU-accelerated directional motion blur.
+- **English & Turkish Localization:** Starts in English by default with instant switching between English and Turkish in **Settings → General**.
+- **Auto-Hide Bottom Indicator:** Collapses into a slim centered bottom bar when hidden and reveals only when the cursor reaches it, preventing accidental triggers in screen corners.
+- **Live Window Previews:** Hovering a running app icon displays real-time DWM window thumbnails with one-click focus and close actions.
+- **Floating Media Panel:** Dedicated media panel beside the dock with dynamic album-art ambient glow, minimal live equalizer, and playback progress bar (WinRT SMTC).
+- **Quick Search / Spotlight (`Win + Alt + Space`):** Morphs upward from the bottom indicator for instant app launching, live math calculations, and system commands (Bluetooth, Wi-Fi, Dark Mode, Lock, Sleep, Shut Down, Restart). Automatically disabled during fullscreen games.
+- **Control Center:** Wi-Fi & Bluetooth toggles, Dark Mode, Keep Awake, Screenshot, Lock, Task Manager, DDC/CI monitor brightness, master volume, media card, and live CPU/RAM usage.
+- **Volume Panel & Per-App Mixer:** Individual volume sliders and mute controls for every active app alongside smooth collapsible Output and Input device selectors.
+- **Network, Calendar & System Tray (`^`):** Ethernet/Wi-Fi details, interactive calendar with built-in Focus Timer & Stopwatch, and background tray apps with native right-click menus.
+- **Genie Window Animation:** Smooth 22-strip GPU sweep animation when minimizing and restoring windows.
+- **Per-Monitor Fullscreen Detection & Watchdog:** Automatically hides only on monitors running borderless or exclusive fullscreen games/videos, and automatically restores the native Windows taskbar whenever NovaBar exits.
 
 ---
 
-## Kaynaktan Derleme
+## Keyboard Shortcuts
+
+- **`Win + Alt + Space`** — Quick Search (Spotlight)
+- **`Ctrl + Alt + B`** — Show / Hide NovaBar
+- **`Ctrl + Alt + N`** — Open NovaBar Settings
+- **`Ctrl + Alt + Shift + T`** — Exit NovaBar and restore the Windows taskbar
+
+---
+
+## Build from Source
 
 ```powershell
 cargo build --release
 ```
-Derlenen tek parça bağımsız uygulama `target/release/NovaBar.exe` konumunda oluşur.
+
+The standalone executable is generated at `target/release/NovaBar.exe`.
