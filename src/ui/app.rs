@@ -1,0 +1,1414 @@
+use crate::config::{
+    self, to_wide, BarWidthMode, TaskbarConfig,
+};
+use crate::gfx::d2d::GfxContext;
+use crate::services::fullscreen::FullscreenRulesService;
+use crate::services::genie::WindowGenieAnimator;
+use crate::services::native_taskbar::NativeTaskbarService;
+use crate::services::tray_proxy::{BackgroundTrayApp, TrayProxyService};
+use crate::services::window_tracker::{
+    make_pinned_entry_from_item, TaskbarItem, WindowTrackerService,
+};
+use crate::ui::context_menu::{ContextMenuAction, ContextMenuItem, GlassContextMenu};
+use crate::ui::dock::{DockAction, DockStatusSnapshot, DockWindow};
+use crate::ui::flyouts::{FlyoutAction, FlyoutData, FlyoutHost, FlyoutKind};
+use crate::ui::settings::SettingsWindow;
+use crate::ui::{hiword_i16, loword_i16};
+use crate::win32;
+use crate::win32::audio::{self, AudioDeviceInfo};
+use crate::win32::brightness;
+use crate::win32::media::MediaController;
+use crate::win32::radios::{self, BatteryInfo, CpuSampler, NetworkInfo, RadioSnapshot, SystemMetrics};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::core::PCWSTR;
+use windows::Devices::Radios::RadioKind;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
+    HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
+    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+};
+
+const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
+const HSHELL_FLASH: u32 = 0x8006;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const TIMER_ANIM: usize = 1; // 16ms ONLY while animations are active!
+const TIMER_FAST: usize = 2; // 180ms TrayGuard + Auto-Hide + dirty window check
+const TIMER_SLOW: usize = 3; // 1000ms Clock + Fullscreen + Volume/Media/Metrics
+
+const HK_TOGGLE_BAR: i32 = 101;
+const HK_OPEN_SETTINGS: i32 = 102;
+const HK_RESTORE_TASKBAR: i32 = 103;
+
+static PIN_FOLDER_DIRTY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static APP: RefCell<Option<AppController>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppController) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
+        borrow.as_mut().map(f)
+    })
+}
+
+pub struct AppController {
+    gfx: GfxContext,
+    cfg: TaskbarConfig,
+    last_startup_reg: bool,
+    native_taskbar: NativeTaskbarService,
+    window_tracker: WindowTrackerService,
+    fullscreen: FullscreenRulesService,
+    tray_proxy: TrayProxyService,
+    genie: WindowGenieAnimator,
+    media_ctrl: MediaController,
+    radios: Arc<Mutex<RadioSnapshot>>,
+    cpu_sampler: CpuSampler,
+
+    docks: Vec<DockWindow>,
+    primary_hwnd: HWND,
+    shell_hook_msg: u32,
+    items: Vec<TaskbarItem>,
+    manual_hidden: bool,
+    game_frozen: bool,
+
+    // Cached system state
+    volume_percent: i32,
+    is_muted: bool,
+    volume_glyph: &'static str,
+    brightness_percent: i32,
+    brightness_supported: bool,
+    is_dark_mode: bool,
+    is_keep_awake: bool,
+    network: NetworkInfo,
+    battery: BatteryInfo,
+    metrics: SystemMetrics,
+    output_devices: Vec<AudioDeviceInfo>,
+    input_devices: Vec<AudioDeviceInfo>,
+    tray_apps: Vec<BackgroundTrayApp>,
+    slow_tick_count: u64,
+    anim_timer_active: bool,
+
+    context_menu: GlassContextMenu,
+    flyout: FlyoutHost,
+    settings: SettingsWindow,
+}
+
+impl AppController {
+    fn new() -> windows::core::Result<Self> {
+        let gfx = GfxContext::new()?;
+        let cfg = config::load_or_create_config();
+        let last_startup_reg = cfg.run_at_startup;
+        config::apply_startup_registry(cfg.run_at_startup);
+
+        DockWindow::register(dock_wnd_proc);
+        let context_menu = GlassContextMenu::new(ctx_backdrop_proc, ctx_menu_proc);
+        let flyout = FlyoutHost::new(flyout_wnd_proc);
+        let settings = SettingsWindow::new(settings_wnd_proc);
+
+        let shell_msg_w = to_wide("SHELLHOOK");
+        let shell_hook_msg = unsafe { RegisterWindowMessageW(PCWSTR(shell_msg_w.as_ptr())) };
+
+        let (vol, muted) = audio::get_master_volume();
+        let radios = Arc::new(Mutex::new(RadioSnapshot::default()));
+        radios::refresh_radios_async(Arc::clone(&radios));
+        let media_ctrl = MediaController::new();
+        media_ctrl.refresh_async();
+
+        let mut app = Self {
+            gfx,
+            cfg,
+            last_startup_reg,
+            native_taskbar: NativeTaskbarService::new(),
+            window_tracker: WindowTrackerService::new(),
+            fullscreen: FullscreenRulesService::new(),
+            tray_proxy: TrayProxyService::new(),
+            genie: WindowGenieAnimator::new(),
+            media_ctrl,
+            radios,
+            cpu_sampler: CpuSampler::new(),
+            docks: Vec::new(),
+            primary_hwnd: HWND::default(),
+            shell_hook_msg,
+            items: Vec::new(),
+            manual_hidden: false,
+            game_frozen: false,
+            volume_percent: vol,
+            is_muted: muted,
+            volume_glyph: volume_glyph_for(vol, muted),
+            brightness_percent: 80,
+            brightness_supported: false,
+            is_dark_mode: radios::is_windows_dark_mode(),
+            is_keep_awake: false,
+            network: radios::query_network_info(),
+            battery: radios::query_battery(),
+            metrics: SystemMetrics::default(),
+            output_devices: Vec::new(),
+            input_devices: Vec::new(),
+            tray_apps: Vec::new(),
+            slow_tick_count: 0,
+            anim_timer_active: false,
+            context_menu,
+            flyout,
+            settings,
+        };
+
+        app.rebuild_docks();
+        app.tray_proxy.start();
+        app.window_tracker.start_hooks();
+        app.window_tracker.refresh_now(&app.cfg);
+        app.items = app.window_tracker.build_combined_items(&app.cfg);
+        app.apply_native_taskbar_and_work_area();
+        app.render_all_docks();
+        app.start_pin_watcher_thread();
+
+        if let Some(b) = brightness::try_get_brightness(app.primary_hwnd) {
+            app.brightness_supported = true;
+            app.brightness_percent = b;
+        }
+
+        win32::trim_working_set();
+        Ok(app)
+    }
+
+    fn start_pin_watcher_thread(&self) {
+        let dir = config::windows_pinned_folder();
+        if !dir.exists() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let wide = to_wide(&dir.to_string_lossy());
+            unsafe {
+                let Ok(handle) = FindFirstChangeNotificationW(
+                    PCWSTR(wide.as_ptr()),
+                    false,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                ) else {
+                    return;
+                };
+                if handle.is_invalid() {
+                    return;
+                }
+                loop {
+                    let wait = WaitForSingleObject(handle, u32::MAX);
+                    if wait.0 == 0 {
+                        PIN_FOLDER_DIRTY.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        if FindNextChangeNotification(handle).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let _ = FindCloseChangeNotification(handle);
+            }
+        });
+    }
+
+    fn rebuild_docks(&mut self) {
+        if !self.primary_hwnd.is_invalid() {
+            unsafe {
+                let _ = DeregisterShellHookWindow(self.primary_hwnd);
+                let _ = UnregisterHotKey(self.primary_hwnd, HK_TOGGLE_BAR);
+                let _ = UnregisterHotKey(self.primary_hwnd, HK_OPEN_SETTINGS);
+                let _ = UnregisterHotKey(self.primary_hwnd, HK_RESTORE_TASKBAR);
+                let _ = KillTimer(self.primary_hwnd, TIMER_ANIM);
+                let _ = KillTimer(self.primary_hwnd, TIMER_FAST);
+                let _ = KillTimer(self.primary_hwnd, TIMER_SLOW);
+            }
+            self.anim_timer_active = false;
+        }
+        self.docks.clear();
+        self.primary_hwnd = HWND::default();
+
+        let all_mons = win32::enumerate_monitors();
+        let target_mons: Vec<_> = if self.cfg.show_on_all_monitors {
+            all_mons
+        } else {
+            let chosen = all_mons
+                .iter()
+                .find(|m| {
+                    if self.cfg.target_monitor_device.eq_ignore_ascii_case("Primary") {
+                        m.is_primary
+                    } else {
+                        m.device_name.eq_ignore_ascii_case(&self.cfg.target_monitor_device)
+                    }
+                })
+                .cloned()
+                .or_else(|| all_mons.into_iter().next());
+            chosen.into_iter().collect()
+        };
+
+        for mon in target_mons {
+            if let Some(dock) = DockWindow::new(&self.gfx, mon, &self.cfg) {
+                if self.primary_hwnd.is_invalid() || dock.monitor.is_primary {
+                    self.primary_hwnd = dock.hwnd;
+                }
+                self.docks.push(dock);
+            }
+        }
+
+        if !self.primary_hwnd.is_invalid() {
+            unsafe {
+                let _ = RegisterShellHookWindow(self.primary_hwnd);
+                let _ = RegisterHotKey(self.primary_hwnd, HK_TOGGLE_BAR, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 'B' as u32);
+                let _ = RegisterHotKey(self.primary_hwnd, HK_OPEN_SETTINGS, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0), 'N' as u32);
+                let _ = RegisterHotKey(self.primary_hwnd, HK_RESTORE_TASKBAR, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0), 'T' as u32);
+                let _ = SetTimer(self.primary_hwnd, TIMER_FAST, 180, None);
+                let _ = SetTimer(self.primary_hwnd, TIMER_SLOW, 1000, None);
+            }
+        }
+    }
+
+    fn apply_native_taskbar_and_work_area(&mut self) {
+        let covered: Vec<String> = self.docks.iter().map(|d| d.monitor.device_name.clone()).collect();
+        self.native_taskbar.set_native_taskbar_hidden(self.cfg.hide_native_taskbar, &covered);
+
+        let primary_scale = self
+            .docks
+            .iter()
+            .find(|d| d.monitor.is_primary)
+            .map(|d| d.monitor.dpi_scale)
+            .unwrap_or(1.0);
+        let reserve = self.cfg.reserve_screen_space && !self.cfg.auto_hide && !self.manual_hidden && !self.fullscreen.should_hide;
+        let v_margin = if self.cfg.width_mode == BarWidthMode::FullWidth { 0.0 } else { self.cfg.vertical_margin };
+        let reserve_px = ((self.cfg.bar_height + v_margin) * primary_scale as f64).round() as i32;
+        self.native_taskbar.update_primary_work_area(reserve, self.cfg.position, reserve_px);
+    }
+
+    fn status_snapshot(&self) -> DockStatusSnapshot {
+        DockStatusSnapshot {
+            volume_percent: self.volume_percent,
+            is_muted: self.is_muted,
+            volume_glyph: self.volume_glyph,
+            network: self.network.clone(),
+            battery: self.battery.clone(),
+            media: self.media_ctrl.snapshot(),
+        }
+    }
+
+    fn flyout_data(&self) -> FlyoutData {
+        FlyoutData {
+            volume_percent: self.volume_percent,
+            is_muted: self.is_muted,
+            volume_glyph: self.volume_glyph,
+            brightness_percent: self.brightness_percent,
+            brightness_supported: self.brightness_supported,
+            is_dark_mode: self.is_dark_mode,
+            is_keep_awake: self.is_keep_awake,
+            radios: self.radios.lock().map(|g| g.clone()).unwrap_or_default(),
+            network: self.network.clone(),
+            media: self.media_ctrl.snapshot(),
+            metrics: self.metrics.clone(),
+            output_devices: self.output_devices.clone(),
+            input_devices: self.input_devices.clone(),
+            tray_apps: self.tray_apps.clone(),
+        }
+    }
+
+    fn has_any_flyout_open(&self) -> bool {
+        self.flyout.is_open() || self.context_menu.is_visible_or_animating()
+    }
+
+    fn render_all_docks(&mut self) {
+        let status = self.status_snapshot();
+        for dock in &mut self.docks {
+            dock.update_geometry_and_render(&self.gfx, &self.cfg, &self.items, &status);
+        }
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        let needed = self.genie.is_animating()
+            || self.context_menu.needs_animation()
+            || self.flyout.needs_animation()
+            || self.docks.iter().any(|d| d.needs_animation());
+        if needed && !self.anim_timer_active && !self.primary_hwnd.is_invalid() {
+            unsafe { let _ = SetTimer(self.primary_hwnd, TIMER_ANIM, 16, None); }
+            self.anim_timer_active = true;
+        } else if !needed && self.anim_timer_active && !self.primary_hwnd.is_invalid() {
+            unsafe { let _ = KillTimer(self.primary_hwnd, TIMER_ANIM); }
+            self.anim_timer_active = false;
+        }
+    }
+
+    fn save_config_and_apply(&mut self, rebuild_monitors: bool) {
+        if self.last_startup_reg != self.cfg.run_at_startup {
+            config::apply_startup_registry(self.cfg.run_at_startup);
+            self.last_startup_reg = self.cfg.run_at_startup;
+        }
+        let _ = config::save_config(&self.cfg);
+        if rebuild_monitors {
+            self.rebuild_docks();
+        }
+        self.items = self.window_tracker.build_combined_items(&self.cfg);
+        self.apply_native_taskbar_and_work_area();
+        self.render_all_docks();
+        if self.flyout.is_open() {
+            let data = self.flyout_data();
+            self.flyout.sync_window_size(&self.cfg, &data);
+            self.flyout.render(&self.gfx, &self.cfg, &data);
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn toggle_flyout(&mut self, kind: FlyoutKind, anchor_x: i32, anchor_y: i32) {
+        if self.flyout.is_kind_open(kind) {
+            self.flyout.begin_close();
+            self.ensure_anim_timer();
+            return;
+        }
+        if self.flyout.was_just_closed(kind) {
+            return;
+        }
+        self.context_menu.destroy_immediately();
+
+        // Refresh on-demand data right before opening
+        match kind {
+            FlyoutKind::ControlCenter => {
+                radios::refresh_radios_async(Arc::clone(&self.radios));
+                self.media_ctrl.refresh_async();
+                self.is_dark_mode = radios::is_windows_dark_mode();
+                self.metrics = self.cpu_sampler.sample();
+                if let Some(b) = brightness::try_get_brightness(self.primary_hwnd) {
+                    self.brightness_supported = true;
+                    self.brightness_percent = b;
+                }
+            }
+            FlyoutKind::Volume => {
+                let (v, m) = audio::get_master_volume();
+                self.volume_percent = v;
+                self.is_muted = m;
+                self.volume_glyph = volume_glyph_for(v, m);
+                self.output_devices = audio::get_audio_devices(false);
+                self.input_devices = audio::get_audio_devices(true);
+            }
+            FlyoutKind::Network => {
+                self.network = radios::query_network_info();
+                radios::refresh_radios_async(Arc::clone(&self.radios));
+            }
+            FlyoutKind::Tray => {
+                self.tray_apps = self.tray_proxy.get_running_tray_apps();
+            }
+            FlyoutKind::Calendar => {}
+        }
+
+        let data = self.flyout_data();
+        self.flyout.open(&self.gfx, &self.cfg, kind, anchor_x, anchor_y, &data);
+        self.ensure_anim_timer();
+    }
+
+    fn handle_cli_args(&mut self) {
+        let anchor = self
+            .docks
+            .first()
+            .map(|d| {
+                let b = d.monitor.bounds;
+                ((b.left + b.right) / 2, b.bottom - 58)
+            })
+            .unwrap_or((960, 1020));
+
+        for arg in std::env::args().skip(1) {
+            match arg.as_str() {
+                "--force-reveal" => {
+                    self.cfg.auto_hide = false;
+                    self.cfg.hide_on_fullscreen = false;
+                    for d in &mut self.docks {
+                        d.set_hidden_by_rule(false);
+                        d.reveal_progress = 1.0;
+                        d.target_revealed = true;
+                    }
+                    self.render_all_docks();
+                }
+                "--open-settings" => self.settings.open(&self.gfx, &self.cfg),
+                "--open-control-center" => self.toggle_flyout(FlyoutKind::ControlCenter, anchor.0, anchor.1),
+                "--open-volume" => self.toggle_flyout(FlyoutKind::Volume, anchor.0, anchor.1),
+                "--open-network" => self.toggle_flyout(FlyoutKind::Network, anchor.0, anchor.1),
+                "--open-calendar" => self.toggle_flyout(FlyoutKind::Calendar, anchor.0, anchor.1),
+                "--open-tray" => self.toggle_flyout(FlyoutKind::Tray, anchor.0, anchor.1),
+                _ => {}
+            }
+        }
+    }
+
+    fn on_timer_anim(&mut self) {
+        if self.genie.is_animating() {
+            self.genie.tick(&self.gfx);
+        }
+        if self.context_menu.is_visible_or_animating() {
+            self.context_menu.tick_and_render(&self.gfx, &self.cfg);
+        }
+        if !self.flyout.hwnd.is_invalid() {
+            let data = self.flyout_data();
+            self.flyout.tick_and_render(&self.gfx, &self.cfg, &data);
+        }
+        let any_open = self.has_any_flyout_open();
+        let mut dock_changed = false;
+        for d in &mut self.docks {
+            if d.update_auto_hide(&self.cfg, any_open) {
+                dock_changed = true;
+            }
+        }
+        if dock_changed {
+            self.render_all_docks();
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn on_timer_fast(&mut self) {
+        if !self.game_frozen {
+            self.native_taskbar.enforce_hidden_if_needed();
+        }
+
+        if PIN_FOLDER_DIRTY.swap(false, Ordering::Relaxed) {
+            if config::sync_windows_pinned_apps(&mut self.cfg) {
+                let _ = config::save_config(&self.cfg);
+                self.items = self.window_tracker.build_combined_items(&self.cfg);
+                self.render_all_docks();
+            }
+        }
+
+        let mut need_dock_redraw = false;
+        if !self.game_frozen && WindowTrackerService::take_dirty() {
+            self.window_tracker.refresh_now(&self.cfg);
+            self.items = self.window_tracker.build_combined_items(&self.cfg);
+            need_dock_redraw = true;
+        }
+
+        if !self.game_frozen {
+            let any_open = self.has_any_flyout_open();
+            for d in &mut self.docks {
+                if d.update_auto_hide(&self.cfg, any_open) {
+                    need_dock_redraw = true;
+                }
+            }
+        }
+
+        if need_dock_redraw {
+            self.render_all_docks();
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn on_timer_slow(&mut self) {
+        self.slow_tick_count += 1;
+        if self.slow_tick_count == 3 {
+            win32::trim_working_set();
+        }
+
+        // Evaluate fullscreen & Zero-Overhead Game Freeze Mode
+        if self.fullscreen.evaluate(&self.cfg) {
+            let hide = self.fullscreen.should_hide || self.manual_hidden;
+            for d in &mut self.docks {
+                d.set_hidden_by_rule(hide);
+            }
+            let freeze = self.fullscreen.should_hide && self.cfg.enable_game_freeze_mode;
+            self.set_game_freeze(freeze);
+            if hide {
+                self.flyout.destroy_immediately();
+                self.context_menu.destroy_immediately();
+            }
+        }
+
+        if self.game_frozen {
+            return;
+        }
+
+        // Volume sync every 2s
+        if self.slow_tick_count % 2 == 0 {
+            let (v, m) = audio::get_master_volume();
+            self.volume_percent = v;
+            self.is_muted = m;
+            self.volume_glyph = volume_glyph_for(v, m);
+        }
+
+        // Media & Hardware sync every 3s / 6s
+        if self.slow_tick_count % 3 == 0 && (self.cfg.show_floating_media_panel || self.flyout.is_kind_open(FlyoutKind::ControlCenter)) {
+            self.media_ctrl.refresh_async();
+        }
+        if self.slow_tick_count % 6 == 0 {
+            self.battery = radios::query_battery();
+            self.network = radios::query_network_info();
+        }
+        // Safety window refresh every 15s
+        if self.slow_tick_count % 15 == 0 {
+            self.window_tracker.refresh_now(&self.cfg);
+            self.items = self.window_tracker.build_combined_items(&self.cfg);
+        }
+
+        // Update Calendar stopwatch/pomodoro or ControlCenter CPU/RAM when open
+        let timer_ticked = self.flyout.tick_timer();
+        if self.flyout.is_kind_open(FlyoutKind::ControlCenter) {
+            self.metrics = self.cpu_sampler.sample();
+            let data = self.flyout_data();
+            self.flyout.render(&self.gfx, &self.cfg, &data);
+        } else if self.flyout.is_kind_open(FlyoutKind::Calendar) || timer_ticked {
+            let data = self.flyout_data();
+            self.flyout.render(&self.gfx, &self.cfg, &data);
+        }
+
+        // Keep dock clock crisp
+        self.render_all_docks();
+    }
+
+    fn set_game_freeze(&mut self, freeze: bool) {
+        if self.game_frozen == freeze {
+            return;
+        }
+        self.game_frozen = freeze;
+        self.native_taskbar.set_paused(freeze);
+        self.window_tracker.paused = freeze;
+        if !freeze {
+            self.window_tracker.refresh_now(&self.cfg);
+            self.items = self.window_tracker.build_combined_items(&self.cfg);
+            self.render_all_docks();
+        }
+    }
+
+    fn on_dock_click(&mut self, dock_hwnd: HWND, x_px: i32, y_px: i32, button: u8) {
+        let Some(dock_idx) = self.docks.iter().position(|d| d.hwnd == dock_hwnd) else {
+            return;
+        };
+        let hit = self.docks[dock_idx].hit_test_px(x_px, y_px);
+
+        // Right-click on empty dock space -> dock quick menu
+        if button == 2 && hit.is_none() {
+            let pt = win32::get_cursor_pos();
+            let items = vec![
+                ContextMenuItem::item("NovaBar Ayarları", "\u{E713}", ContextMenuAction::OpenSettings),
+                ContextMenuItem::item(
+                    if self.cfg.auto_hide { "Otomatik Gizlemeyi Kapat" } else { "Otomatik Gizlemeyi Aç" },
+                    "\u{E70D}",
+                    ContextMenuAction::ToggleAutoHide,
+                ),
+                ContextMenuItem::separator(),
+                ContextMenuItem::item("Windows Görev Çubuğunu Geri Getir", "\u{E777}", ContextMenuAction::RestoreWindowsTaskbar),
+                ContextMenuItem::danger("NovaBar'dan Çık", "\u{E7E8}", ContextMenuAction::ExitApp),
+            ];
+            self.context_menu.open(&self.gfx, &self.cfg, pt.x, pt.y, items);
+            self.ensure_anim_timer();
+            return;
+        }
+
+        let Some((act, rect)) = hit else { return };
+        let (anchor_x, anchor_y) = self.docks[dock_idx].dip_rect_to_anchor_px(rect, &self.cfg);
+        let (center_x, center_y) = self.docks[dock_idx].dip_rect_to_screen_center_px(rect);
+        let dock_dev = self.docks[dock_idx].monitor.device_name.clone();
+
+        match act {
+            DockAction::Start => {
+                if button == 0 {
+                    win32::trigger_start_menu();
+                }
+            }
+            DockAction::ShowDesktop => {
+                if button == 0 {
+                    win32::trigger_show_desktop();
+                }
+            }
+            DockAction::Settings => {
+                if button == 0 {
+                    self.flyout.destroy_immediately();
+                    self.settings.open(&self.gfx, &self.cfg);
+                }
+            }
+            DockAction::SystemTray => {
+                if button == 0 {
+                    self.toggle_flyout(FlyoutKind::Tray, anchor_x, anchor_y);
+                }
+            }
+            DockAction::Volume => {
+                if button == 0 {
+                    self.toggle_flyout(FlyoutKind::Volume, anchor_x, anchor_y);
+                } else if button == 1 {
+                    audio::toggle_mute();
+                    let (v, m) = audio::get_master_volume();
+                    self.volume_percent = v;
+                    self.is_muted = m;
+                    self.volume_glyph = volume_glyph_for(v, m);
+                    self.render_all_docks();
+                }
+            }
+            DockAction::Network => {
+                if button == 0 {
+                    self.toggle_flyout(FlyoutKind::Network, anchor_x, anchor_y);
+                }
+            }
+            DockAction::Battery | DockAction::ControlCenter => {
+                if button == 0 {
+                    self.toggle_flyout(FlyoutKind::ControlCenter, anchor_x, anchor_y);
+                }
+            }
+            DockAction::Clock => {
+                if button == 0 {
+                    self.toggle_flyout(FlyoutKind::Calendar, anchor_x, anchor_y);
+                }
+            }
+            DockAction::MediaPrev => {
+                if button == 0 { self.media_ctrl.previous(); }
+            }
+            DockAction::MediaPlayPause => {
+                if button == 0 { self.media_ctrl.play_pause(); }
+            }
+            DockAction::MediaNext => {
+                if button == 0 { self.media_ctrl.next(); }
+            }
+            DockAction::TaskItem(idx) => {
+                let Some(item) = self.items.get(idx).cloned() else { return };
+                if button == 0 {
+                    // Left click: Launch, Genie Minimize, Genie Restore, or Focus!
+                    if let Some(hwnd) = item.primary_hwnd() {
+                        if WindowTrackerService::is_window_currently_foreground(hwnd) {
+                            self.genie.play_minimize(&self.gfx, &self.cfg, hwnd, &dock_dev, center_x, center_y);
+                        } else if win32::is_minimized(hwnd) {
+                            self.genie.play_restore(&self.gfx, &self.cfg, hwnd, &dock_dev, center_x, center_y);
+                            WindowTrackerService::set_last_external_fg(hwnd);
+                        } else {
+                            win32::restore_and_focus_window(hwnd);
+                            WindowTrackerService::set_last_external_fg(hwnd);
+                        }
+                        WindowTrackerService::mark_dirty();
+                        self.ensure_anim_timer();
+                    } else if !item.executable_path.is_empty() {
+                        win32::shell_execute(&item.executable_path, &item.arguments, &item.working_directory);
+                    }
+                } else if button == 1 && self.cfg.middle_click_opens_new_instance {
+                    win32::shell_execute(&item.executable_path, &item.arguments, &item.working_directory);
+                } else if button == 2 {
+                    // Right-click -> Click-Swallowing Liquid Glass Context Menu (dock stays open!)
+                    self.flyout.destroy_immediately();
+                    let mut menu = Vec::new();
+                    if let Some(hwnd) = item.primary_hwnd() {
+                        menu.push(ContextMenuItem::item(
+                            "Pencereye Odaklan",
+                            "\u{E8A7}",
+                            ContextMenuAction::LaunchOrFocus {
+                                exe: item.executable_path.clone(),
+                                args: item.arguments.clone(),
+                                wd: item.working_directory.clone(),
+                                hwnd: Some(hwnd.0 as isize),
+                            },
+                        ));
+                        menu.push(ContextMenuItem::item(
+                            "Yeni Pencere Aç",
+                            "\u{E710}",
+                            ContextMenuAction::NewWindow {
+                                exe: item.executable_path.clone(),
+                                args: item.arguments.clone(),
+                                wd: item.working_directory.clone(),
+                            },
+                        ));
+                        menu.push(ContextMenuItem::item(
+                            "Simge Durumuna Küçült",
+                            "\u{E921}",
+                            ContextMenuAction::MinimizeWindow(hwnd.0 as isize),
+                        ));
+                        menu.push(ContextMenuItem::item(
+                            if win32::is_maximized(hwnd) { "Önceki Boyut" } else { "Ekranı Kapla" },
+                            "\u{E922}",
+                            ContextMenuAction::MaximizeRestoreWindow(hwnd.0 as isize),
+                        ));
+                    } else {
+                        menu.push(ContextMenuItem::item(
+                            format!("{} Başlat", item.app_name),
+                            "\u{E768}",
+                            ContextMenuAction::NewWindow {
+                                exe: item.executable_path.clone(),
+                                args: item.arguments.clone(),
+                                wd: item.working_directory.clone(),
+                            },
+                        ));
+                    }
+
+                    menu.push(ContextMenuItem::separator());
+                    if !item.executable_path.is_empty() {
+                        menu.push(ContextMenuItem::item(
+                            if item.is_pinned { "Dock'tan Sabitlemeyi Kaldır" } else { "Dock'a Sabitle" },
+                            if item.is_pinned { "\u{E77A}" } else { "\u{E718}" },
+                            ContextMenuAction::TogglePin {
+                                key: item.key.clone(),
+                                name: item.app_name.clone(),
+                                exe: item.executable_path.clone(),
+                                args: item.arguments.clone(),
+                                wd: item.working_directory.clone(),
+                                is_pinned: item.is_pinned,
+                            },
+                        ));
+                    }
+
+                    if let Some(hwnd) = item.primary_hwnd() {
+                        menu.push(ContextMenuItem::separator());
+                        menu.push(ContextMenuItem::danger(
+                            "Pencereyi Kapat",
+                            "\u{E8BB}",
+                            ContextMenuAction::CloseWindow(hwnd.0 as isize),
+                        ));
+                    }
+
+                    let pt = win32::get_cursor_pos();
+                    self.context_menu.open(&self.gfx, &self.cfg, pt.x, anchor_y.min(pt.y), menu);
+                    self.ensure_anim_timer();
+                }
+            }
+        }
+    }
+
+    fn execute_context_action(&mut self, act: ContextMenuAction) {
+        match act {
+            ContextMenuAction::LaunchOrFocus { exe, args, wd, hwnd } => {
+                if let Some(raw) = hwnd {
+                    win32::restore_and_focus_window(HWND(raw as *mut c_void));
+                } else {
+                    win32::shell_execute(&exe, &args, &wd);
+                }
+            }
+            ContextMenuAction::NewWindow { exe, args, wd } => {
+                win32::shell_execute(&exe, &args, &wd);
+            }
+            ContextMenuAction::TogglePin { name, exe, args, wd, is_pinned, .. } => {
+                if is_pinned {
+                    self.cfg.pinned_apps.retain(|p| !p.executable_path.eq_ignore_ascii_case(&exe));
+                } else if !exe.is_empty() {
+                    self.cfg.pinned_apps.push(make_pinned_entry_from_item(&TaskbarItem {
+                        key: String::new(),
+                        app_name: name,
+                        title: String::new(),
+                        executable_path: exe,
+                        arguments: args,
+                        working_directory: wd,
+                        process_name: String::new(),
+                        windows: Vec::new(),
+                        icon: None,
+                        is_active: false,
+                        is_running: false,
+                        is_pinned: true,
+                        is_minimized: false,
+                    }));
+                }
+                self.save_config_and_apply(false);
+            }
+            ContextMenuAction::MinimizeWindow(raw) => {
+                win32::minimize_window(HWND(raw as *mut c_void));
+            }
+            ContextMenuAction::MaximizeRestoreWindow(raw) => {
+                win32::maximize_or_restore(HWND(raw as *mut c_void));
+            }
+            ContextMenuAction::CloseWindow(raw) => {
+                win32::close_window(HWND(raw as *mut c_void));
+                WindowTrackerService::mark_dirty();
+            }
+            ContextMenuAction::OpenSettings => {
+                self.settings.open(&self.gfx, &self.cfg);
+            }
+            ContextMenuAction::ToggleAutoHide => {
+                self.cfg.auto_hide = !self.cfg.auto_hide;
+                self.save_config_and_apply(false);
+            }
+            ContextMenuAction::RestoreWindowsTaskbar => {
+                self.cfg.hide_native_taskbar = false;
+                self.native_taskbar.restore_windows_taskbar();
+                let _ = config::save_config(&self.cfg);
+            }
+            ContextMenuAction::ExitApp => {
+                self.native_taskbar.restore_windows_taskbar();
+                unsafe { PostQuitMessage(0); }
+            }
+            ContextMenuAction::TrayActivate(pid, exe) => {
+                TrayProxyService::activate_or_open_tray_app(&BackgroundTrayApp {
+                    display_name: String::new(),
+                    process_name: String::new(),
+                    executable_path: exe,
+                    pid,
+                    icon: None,
+                    native_icon: None,
+                });
+            }
+            ContextMenuAction::TrayOpenFolder(exe) => {
+                if !exe.is_empty() {
+                    win32::shell_execute("explorer.exe", &format!("/select,\"{}\"", exe), "");
+                }
+            }
+            ContextMenuAction::TrayTerminate(pid) => {
+                TrayProxyService::terminate_tray_app(&BackgroundTrayApp {
+                    display_name: String::new(),
+                    process_name: String::new(),
+                    executable_path: String::new(),
+                    pid,
+                    icon: None,
+                    native_icon: None,
+                });
+            }
+        }
+    }
+
+    fn execute_flyout_action(&mut self, act: FlyoutAction, frac: f32) {
+        match act {
+            FlyoutAction::ToggleWifi => {
+                radios::toggle_radio_async(RadioKind::WiFi, Arc::clone(&self.radios));
+            }
+            FlyoutAction::ToggleBluetooth => {
+                radios::toggle_radio_async(RadioKind::Bluetooth, Arc::clone(&self.radios));
+            }
+            FlyoutAction::ToggleDarkMode => {
+                self.is_dark_mode = radios::toggle_windows_dark_mode();
+            }
+            FlyoutAction::ToggleKeepAwake => {
+                self.is_keep_awake = !self.is_keep_awake;
+                radios::set_keep_awake(self.is_keep_awake);
+            }
+            FlyoutAction::TakeScreenshot => {
+                self.flyout.destroy_immediately();
+                win32::trigger_snipping_tool();
+                return;
+            }
+            FlyoutAction::LockPc => {
+                self.flyout.destroy_immediately();
+                radios::lock_workstation();
+                return;
+            }
+            FlyoutAction::OpenTaskManager => {
+                self.flyout.destroy_immediately();
+                win32::shell_execute("taskmgr.exe", "", "");
+                return;
+            }
+            FlyoutAction::OpenDisplaySettings => {
+                self.flyout.destroy_immediately();
+                win32::shell_execute("ms-settings:display", "", "");
+                return;
+            }
+            FlyoutAction::OpenSoundSettings => {
+                self.flyout.destroy_immediately();
+                win32::shell_execute("ms-settings:sound", "", "");
+                return;
+            }
+            FlyoutAction::OpenNetworkSettings => {
+                self.flyout.destroy_immediately();
+                win32::shell_execute("ms-settings:network", "", "");
+                return;
+            }
+            FlyoutAction::OpenNovaSettings => {
+                self.flyout.destroy_immediately();
+                self.settings.open(&self.gfx, &self.cfg);
+                return;
+            }
+            FlyoutAction::MediaPrev => self.media_ctrl.previous(),
+            FlyoutAction::MediaPlayPause => self.media_ctrl.play_pause(),
+            FlyoutAction::MediaNext => self.media_ctrl.next(),
+            FlyoutAction::ToggleMute => {
+                audio::toggle_mute();
+                let (v, m) = audio::get_master_volume();
+                self.volume_percent = v;
+                self.is_muted = m;
+                self.volume_glyph = volume_glyph_for(v, m);
+                self.render_all_docks();
+            }
+            FlyoutAction::SetVolumeSlider(_) => {
+                let pct = (frac * 100.0).round() as i32;
+                audio::set_master_volume(pct);
+                self.volume_percent = pct;
+                self.is_muted = pct == 0;
+                self.volume_glyph = volume_glyph_for(pct, self.is_muted);
+                self.render_all_docks();
+            }
+            FlyoutAction::SetBrightnessSlider(_) => {
+                let pct = (frac * 100.0).round() as i32;
+                self.brightness_percent = pct;
+                let hwnd_raw = self.primary_hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    brightness::try_set_brightness(HWND(hwnd_raw as *mut c_void), pct);
+                });
+            }
+            FlyoutAction::ToggleOutputAccordion => {
+                self.flyout.output_expanded = !self.flyout.output_expanded;
+                self.ensure_anim_timer();
+            }
+            FlyoutAction::ToggleInputAccordion => {
+                self.flyout.input_expanded = !self.flyout.input_expanded;
+                self.ensure_anim_timer();
+            }
+            FlyoutAction::SelectOutputDevice(id) => {
+                audio::set_default_audio_device(&id);
+                self.output_devices = audio::get_audio_devices(false);
+                let (v, m) = audio::get_master_volume();
+                self.volume_percent = v;
+                self.is_muted = m;
+                self.volume_glyph = volume_glyph_for(v, m);
+                self.render_all_docks();
+            }
+            FlyoutAction::SelectInputDevice(id) => {
+                audio::set_default_audio_device(&id);
+                self.input_devices = audio::get_audio_devices(true);
+            }
+            FlyoutAction::CalPrevMonth => {
+                if self.flyout.cal_month == 1 {
+                    self.flyout.cal_month = 12;
+                    self.flyout.cal_year -= 1;
+                } else {
+                    self.flyout.cal_month -= 1;
+                }
+            }
+            FlyoutAction::CalNextMonth => {
+                if self.flyout.cal_month == 12 {
+                    self.flyout.cal_month = 1;
+                    self.flyout.cal_year += 1;
+                } else {
+                    self.flyout.cal_month += 1;
+                }
+            }
+            FlyoutAction::CalToday => {
+                let now = win32::local_now();
+                self.flyout.cal_year = now.year;
+                self.flyout.cal_month = now.month;
+            }
+            FlyoutAction::TimerModePomodoro => {
+                self.flyout.is_stopwatch = false;
+                self.flyout.timer_running = false;
+                self.flyout.timer_elapsed_secs = 0.0;
+            }
+            FlyoutAction::TimerModeStopwatch => {
+                self.flyout.is_stopwatch = true;
+                self.flyout.timer_running = false;
+                self.flyout.timer_elapsed_secs = 0.0;
+            }
+            FlyoutAction::TimerStartStop => {
+                self.flyout.timer_running = !self.flyout.timer_running;
+                self.flyout.timer_last_tick = std::time::Instant::now();
+            }
+            FlyoutAction::TimerReset => {
+                self.flyout.timer_running = false;
+                self.flyout.timer_elapsed_secs = 0.0;
+            }
+            FlyoutAction::TimerPresetMinutes(m) => {
+                self.flyout.pomodoro_target_secs = m * 60;
+                self.flyout.timer_running = false;
+                self.flyout.timer_elapsed_secs = 0.0;
+            }
+            FlyoutAction::TrayApp(idx) => {
+                if let Some(app) = self.tray_apps.get(idx).cloned() {
+                    self.flyout.destroy_immediately();
+                    if let Some(ref native) = app.native_icon {
+                        if TrayProxyService::send_native_left_click(native) {
+                            return;
+                        }
+                    }
+                    TrayProxyService::activate_or_open_tray_app(&app);
+                    return;
+                }
+            }
+        }
+
+        if self.flyout.is_open() {
+            let data = self.flyout_data();
+            self.flyout.render(&self.gfx, &self.cfg, &data);
+        }
+    }
+
+    fn on_flyout_right_click(&mut self, x_px: i32, y_px: i32) {
+        if let Some(FlyoutAction::TrayApp(idx)) = self.flyout.on_right_click(x_px, y_px) {
+            if let Some(app) = self.tray_apps.get(idx).cloned() {
+                self.flyout.destroy_immediately();
+                // Prefer the application's OWN NATIVE right-click tray menu via TrayProxyService!
+                if let Some(ref native) = app.native_icon {
+                    if TrayProxyService::send_native_right_click(native) {
+                        return;
+                    }
+                }
+                // Clean Liquid Glass fallback menu if the app never sent a callback message
+                let pt = win32::get_cursor_pos();
+                let menu = vec![
+                    ContextMenuItem::item(format!("{} Aç", app.display_name), "\u{E8A7}", ContextMenuAction::TrayActivate(app.pid, app.executable_path.clone())),
+                    ContextMenuItem::item("Dosya Konumunu Aç", "\u{E8B7}", ContextMenuAction::TrayOpenFolder(app.executable_path.clone())),
+                    ContextMenuItem::separator(),
+                    ContextMenuItem::danger("Uygulamayı Sonlandır", "\u{E8BB}", ContextMenuAction::TrayTerminate(app.pid)),
+                ];
+                self.context_menu.open(&self.gfx, &self.cfg, pt.x, pt.y, menu);
+                self.ensure_anim_timer();
+            }
+        }
+    }
+}
+
+fn volume_glyph_for(vol: i32, muted: bool) -> &'static str {
+    if muted || vol <= 0 {
+        "\u{E74F}"
+    } else if vol < 33 {
+        "\u{E993}"
+    } else if vol < 66 {
+        "\u{E994}"
+    } else {
+        "\u{E767}"
+    }
+}
+
+pub fn run() {
+    let Ok(mut controller) = AppController::new() else {
+        return;
+    };
+    controller.handle_cli_args();
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(controller);
+    });
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Cleanly drop AppController so NativeTaskbarService & TrayProxyService restore everything!
+    APP.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+}
+
+unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dock_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_QUERYENDSESSION | WM_ENDSESSION => {
+            with_app(|app| app.native_taskbar.restore_windows_taskbar());
+            return LRESULT(1);
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|app| {
+                app.rebuild_docks();
+                app.apply_native_taskbar_and_work_area();
+                app.render_all_docks();
+            });
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            with_app(|app| match id {
+                HK_TOGGLE_BAR => {
+                    app.manual_hidden = !app.manual_hidden;
+                    for d in &mut app.docks {
+                        d.set_hidden_by_rule(app.manual_hidden);
+                    }
+                    app.apply_native_taskbar_and_work_area();
+                }
+                HK_OPEN_SETTINGS => app.settings.open(&app.gfx, &app.cfg),
+                HK_RESTORE_TASKBAR => {
+                    app.cfg.hide_native_taskbar = false;
+                    app.native_taskbar.restore_windows_taskbar();
+                    let _ = config::save_config(&app.cfg);
+                }
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            with_app(|app| match id {
+                TIMER_ANIM => app.on_timer_anim(),
+                TIMER_FAST => app.on_timer_fast(),
+                TIMER_SLOW => app.on_timer_slow(),
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+            with_app(|app| {
+                let any = app.has_any_flyout_open();
+                let mut changed = false;
+                if let Some(d) = app.docks.iter_mut().find(|d| d.hwnd == hwnd) {
+                    let next = d.hit_test_px(x, y).map(|(a, _)| a);
+                    if next != d.hover_action {
+                        d.hover_action = next;
+                        changed = true;
+                    }
+                    if app.cfg.auto_hide && !d.target_revealed {
+                        if d.update_auto_hide(&app.cfg, any) {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    app.render_all_docks();
+                    app.ensure_anim_timer();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if let Some(d) = app.docks.iter_mut().find(|d| d.hwnd == hwnd) {
+                    if d.hover_action.is_some() {
+                        d.hover_action = None;
+                        app.render_all_docks();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            with_app(|app| app.on_dock_click(hwnd, x, y, 0));
+            return LRESULT(0);
+        }
+        WM_MBUTTONDOWN => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            with_app(|app| app.on_dock_click(hwnd, x, y, 1));
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            with_app(|app| app.on_dock_click(hwnd, x, y, 2));
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                let is_vol = app
+                    .docks
+                    .iter()
+                    .find(|d| d.hwnd == hwnd)
+                    .and_then(|d| d.hover_action.as_ref())
+                    == Some(&DockAction::Volume);
+                if is_vol {
+                    let step = if delta > 0 { 4 } else { -4 };
+                    let next = (app.volume_percent + step).clamp(0, 100);
+                    audio::set_master_volume(next);
+                    app.volume_percent = next;
+                    app.is_muted = next == 0;
+                    app.volume_glyph = volume_glyph_for(next, app.is_muted);
+                    app.render_all_docks();
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {
+            // Check RegisterShellHookWindow message
+            let handled = with_app(|app| {
+                if msg == app.shell_hook_msg {
+                    let code = wparam.0 as u32;
+                    if code == HSHELL_WINDOWDESTROYED && lparam.0 != 0 {
+                        crate::win32::icons::prune_hwnd_icon_cache(HWND(lparam.0 as *mut c_void));
+                    }
+                    if matches!(
+                        code,
+                        HSHELL_WINDOWCREATED
+                            | HSHELL_WINDOWDESTROYED
+                            | HSHELL_WINDOWACTIVATED
+                            | HSHELL_RUDEAPPACTIVATED
+                            | HSHELL_REDRAW
+                            | HSHELL_FLASH
+                    ) {
+                        WindowTrackerService::mark_dirty();
+                    }
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if handled {
+                return LRESULT(0);
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn ctx_backdrop_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // Swallows the first outside click completely and smoothly closes the Liquid Glass context menu!
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                with_app(|app| {
+                    app.context_menu.begin_close();
+                    app.ensure_anim_timer();
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe extern "system" fn ctx_menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEMOVE => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| app.context_menu.on_mouse_move(x, y, &app.gfx, &app.cfg));
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                with_app(|app| app.context_menu.on_mouse_leave(&app.gfx, &app.cfg));
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    if let Some(act) = app.context_menu.on_click(x, y) {
+                        app.execute_context_action(act);
+                    }
+                    app.ensure_anim_timer();
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    with_app(|app| {
+                        if app.flyout.hwnd == hwnd && app.flyout.can_close_on_deactivate() {
+                            app.flyout.begin_close();
+                            app.ensure_anim_timer();
+                        }
+                    });
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    let data = app.flyout_data();
+                    if let Some((act, frac)) = app.flyout.on_mouse_move(x, y, &app.gfx, &app.cfg, &data) {
+                        app.execute_flyout_action(act, frac);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    if let Some((act, frac)) = app.flyout.on_mouse_down(x, y) {
+                        app.execute_flyout_action(act, frac);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                with_app(|app| app.flyout.on_mouse_up());
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| app.on_flyout_right_click(x, y));
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+                with_app(|app| {
+                    let data = app.flyout_data();
+                    app.flyout.on_mouse_wheel(delta, &app.gfx, &app.cfg, &data);
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_MOUSEMOVE => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    if app.settings.on_mouse_move(x, y, &app.gfx, &mut app.cfg) {
+                        app.render_all_docks();
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                with_app(|app| {
+                    let prev_all_mons = app.cfg.show_on_all_monitors;
+                    let (changed, restore_req) = app.settings.on_mouse_down(x, y, &app.gfx, &mut app.cfg);
+                    if restore_req {
+                        app.cfg.hide_native_taskbar = false;
+                        app.native_taskbar.restore_windows_taskbar();
+                        let _ = config::save_config(&app.cfg);
+                    } else if changed {
+                        let rebuild = prev_all_mons != app.cfg.show_on_all_monitors;
+                        app.save_config_and_apply(rebuild);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                with_app(|app| {
+                    if app.settings.on_mouse_up() {
+                        app.save_config_and_apply(false);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+                with_app(|app| app.settings.on_mouse_wheel(delta, &app.gfx, &app.cfg));
+                return LRESULT(0);
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+                with_app(|app| app.settings.close());
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}

@@ -4,6 +4,7 @@ obj/
 publish/
 release_standalone/
 installer_out/
+target/
 
 # Visual Studio / IDE
 .vs/
