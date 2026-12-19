@@ -10,7 +10,7 @@ use crate::services::window_tracker::{
     make_pinned_entry_from_item, TaskbarItem, WindowTrackerService,
 };
 use crate::ui::context_menu::{ContextMenuAction, ContextMenuItem, GlassContextMenu};
-use crate::ui::dock::{DockAction, DockStatusSnapshot, DockWindow};
+use crate::ui::dock::{DockAction, DockStatusSnapshot, DockWindow, DragVisual};
 use crate::ui::flyouts::{FlyoutAction, FlyoutData, FlyoutHost, FlyoutKind};
 use crate::ui::settings::SettingsWindow;
 use crate::ui::{hiword_i16, loword_i16};
@@ -32,15 +32,16 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
+    MOD_CONTROL, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
     HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
-    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
 
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
@@ -68,6 +69,15 @@ fn with_app<R>(f: impl FnOnce(&mut AppController) -> R) -> Option<R> {
         };
         borrow.as_mut().map(f)
     })
+}
+
+struct DockDragState {
+    dock_hwnd: HWND,
+    item_idx: usize,
+    start_x_px: i32,
+    cur_x_px: i32,
+    is_dragging: bool,
+    reordered: bool,
 }
 
 pub struct AppController {
@@ -110,6 +120,7 @@ pub struct AppController {
     context_menu: GlassContextMenu,
     flyout: FlyoutHost,
     settings: SettingsWindow,
+    drag: Option<DockDragState>,
 }
 
 impl AppController {
@@ -171,6 +182,7 @@ impl AppController {
             context_menu,
             flyout,
             settings,
+            drag: None,
         };
 
         app.rebuild_docks();
@@ -324,13 +336,25 @@ impl AppController {
     }
 
     fn has_any_flyout_open(&self) -> bool {
-        self.flyout.is_open() || self.context_menu.is_visible_or_animating()
+        self.flyout.is_open()
+            || self.context_menu.is_visible_or_animating()
+            || self.drag.is_some()
     }
 
     fn render_all_docks(&mut self) {
         let status = self.status_snapshot();
         for dock in &mut self.docks {
-            dock.update_geometry_and_render(&self.gfx, &self.cfg, &self.items, &status);
+            let dv = self.drag.as_ref().and_then(|dr| {
+                if dr.is_dragging && dr.dock_hwnd == dock.hwnd {
+                    Some(DragVisual {
+                        item_idx: dr.item_idx,
+                        cursor_x_dip: dr.cur_x_px as f32 / dock.monitor.dpi_scale,
+                    })
+                } else {
+                    None
+                }
+            });
+            dock.update_geometry_and_render(&self.gfx, &self.cfg, &self.items, &status, dv);
         }
     }
 
@@ -582,6 +606,104 @@ impl AppController {
             self.window_tracker.refresh_now(&self.cfg);
             self.items = self.window_tracker.build_combined_items(&self.cfg);
             self.render_all_docks();
+        }
+    }
+
+    fn on_dock_mouse_down_left(&mut self, dock_hwnd: HWND, x_px: i32, y_px: i32) {
+        let Some(dock_idx) = self.docks.iter().position(|d| d.hwnd == dock_hwnd) else {
+            return;
+        };
+        if let Some((DockAction::TaskItem(idx), _)) = self.docks[dock_idx].hit_test_px(x_px, y_px) {
+            // Defer click until WM_LBUTTONUP so horizontal dragging smoothly reorders dock icons!
+            self.drag = Some(DockDragState {
+                dock_hwnd,
+                item_idx: idx,
+                start_x_px: x_px,
+                cur_x_px: x_px,
+                is_dragging: false,
+                reordered: false,
+            });
+            unsafe { let _ = SetCapture(dock_hwnd); }
+            return;
+        }
+        self.on_dock_click(dock_hwnd, x_px, y_px, 0);
+    }
+
+    fn on_dock_drag_move(&mut self, dock_hwnd: HWND, x_px: i32) -> bool {
+        let Some(mut dr) = self.drag.take() else {
+            return false;
+        };
+        if dr.dock_hwnd != dock_hwnd {
+            self.drag = Some(dr);
+            return false;
+        }
+        let Some(dock) = self.docks.iter().find(|d| d.hwnd == dock_hwnd) else {
+            return false;
+        };
+        let scale = dock.monitor.dpi_scale;
+        dr.cur_x_px = x_px;
+        if !dr.is_dragging && (x_px - dr.start_x_px).abs() >= (6.0 * scale).round() as i32 {
+            dr.is_dragging = true;
+            self.flyout.destroy_immediately();
+            self.context_menu.destroy_immediately();
+        }
+
+        if dr.is_dragging {
+            let cur_x_dip = x_px as f32 / scale;
+            // Find which TaskItem slot midpoint the cursor has crossed
+            let mut target_idx = dr.item_idx;
+            for hit in &dock.hit_regions {
+                if let DockAction::TaskItem(idx) = hit.action {
+                    let mid = hit.rect.x + hit.rect.w * 0.5;
+                    if idx < dr.item_idx && cur_x_dip < mid {
+                        target_idx = idx;
+                        break;
+                    }
+                    if idx > dr.item_idx && cur_x_dip > mid {
+                        target_idx = idx;
+                    }
+                }
+            }
+
+            if target_idx != dr.item_idx && dr.item_idx < self.items.len() && target_idx < self.items.len() {
+                let moved = self.items.remove(dr.item_idx);
+                self.items.insert(target_idx, moved);
+                dr.item_idx = target_idx;
+                dr.reordered = true;
+
+                // Persist new visual order into custom_item_order & sync pinned_apps order
+                self.cfg.custom_item_order = self.items.iter().map(|it| it.key.clone()).collect();
+                let order_keys: Vec<String> = self.cfg.custom_item_order.clone();
+                self.cfg.pinned_apps.sort_by_key(|p| {
+                    let k = crate::services::window_tracker::app_key_from_path(&p.executable_path, &p.name);
+                    order_keys
+                        .iter()
+                        .position(|ok| ok.eq_ignore_ascii_case(&k))
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            self.drag = Some(dr);
+            self.render_all_docks();
+            return true;
+        }
+
+        self.drag = Some(dr);
+        true
+    }
+
+    fn on_dock_mouse_up_left(&mut self, dock_hwnd: HWND, x_px: i32, y_px: i32, canceled: bool) {
+        let Some(dr) = self.drag.take() else {
+            return;
+        };
+        unsafe { let _ = ReleaseCapture(); }
+
+        if dr.is_dragging {
+            if dr.reordered {
+                let _ = config::save_config(&self.cfg);
+            }
+            self.render_all_docks();
+        } else if !canceled {
+            self.on_dock_click(dock_hwnd, x_px, y_px, 0);
         }
     }
 
@@ -1147,6 +1269,9 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             };
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
             with_app(|app| {
+                if app.on_dock_drag_move(hwnd, x) {
+                    return;
+                }
                 let any = app.has_any_flyout_open();
                 let mut changed = false;
                 if let Some(d) = app.docks.iter_mut().find(|d| d.hwnd == hwnd) {
@@ -1182,7 +1307,17 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_LBUTTONDOWN => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
-            with_app(|app| app.on_dock_click(hwnd, x, y, 0));
+            with_app(|app| app.on_dock_mouse_down_left(hwnd, x, y));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            with_app(|app| app.on_dock_mouse_up_left(hwnd, x, y, false));
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| app.on_dock_mouse_up_left(hwnd, 0, 0, true));
             return LRESULT(0);
         }
         WM_MBUTTONDOWN => {

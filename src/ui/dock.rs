@@ -48,6 +48,12 @@ pub struct DockStatusSnapshot {
     pub media: MediaState,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DragVisual {
+    pub item_idx: usize,
+    pub cursor_x_dip: f32,
+}
+
 pub struct DockWindow {
     pub monitor: win32::MonitorInfo,
     pub hwnd: HWND,
@@ -216,6 +222,7 @@ impl DockWindow {
         cfg: &TaskbarConfig,
         items: &[TaskbarItem],
         status: &DockStatusSnapshot,
+        drag_visual: Option<DragVisual>,
     ) {
         if self.hidden_by_rule {
             return;
@@ -407,6 +414,7 @@ impl DockWindow {
             mod_sp,
             dock_op,
             self.hover_action.as_ref(),
+            drag_visual,
             &mut self.hit_regions,
         );
 
@@ -426,6 +434,7 @@ impl DockWindow {
             mod_sp,
             dock_op,
             self.hover_action.as_ref(),
+            drag_visual,
             &mut self.hit_regions,
         );
 
@@ -452,6 +461,7 @@ impl DockWindow {
             mod_sp,
             dock_op,
             self.hover_action.as_ref(),
+            drag_visual,
             &mut self.hit_regions,
         );
 
@@ -634,6 +644,7 @@ fn render_zone(
     mod_sp: f32,
     op: f32,
     hover: Option<&DockAction>,
+    drag_visual: Option<DragVisual>,
     hits: &mut Vec<HitRegion<DockAction>>,
 ) {
     let sp = mod_sp.max(3.0);
@@ -683,6 +694,8 @@ fn render_zone(
                 let iy = dock_y + (bar_h - item_h) * 0.5;
                 let icon_sz = (cfg.icon_size as f32).clamp(16.0, (item_h - 6.0).max(16.0));
 
+                let mut floating_drag: Option<(RectF, &TaskbarItem)> = None;
+                let items_start_x = *cursor_x;
                 for (idx, it) in items.iter().enumerate() {
                     if id == widget_ids::PINNED_APPS && !it.is_pinned {
                         continue;
@@ -693,76 +706,112 @@ fn render_zone(
                     let iw = item_slot_width(cfg, it);
                     let rect = RectF::new(*cursor_x, iy, iw, item_h);
                     let act = DockAction::TaskItem(idx);
-                    let hov = hover == Some(&act);
+                    let is_dragged_slot = drag_visual.map(|d| d.item_idx == idx).unwrap_or(false);
+                    let hov = !is_dragged_slot && hover == Some(&act);
 
-                    if it.is_active {
-                        let bg = if cfg.active_indicator == IndicatorStyle::BackgroundGlow {
-                            pal.accent.with_alpha(0.32 * op)
+                    if is_dragged_slot {
+                        // Subtle translucent slot placeholder where the dragged app will drop
+                        fill_rounded_rect(dc, rect.inset(2.0), btn_r, pal.accent.with_alpha(0.14 * op));
+                        stroke_rounded_rect(dc, rect.inset(2.5), (btn_r - 0.5).max(0.0), pal.accent.with_alpha(0.42 * op), 1.0);
+                        floating_drag = Some((rect, it));
+                    } else {
+                        if it.is_active {
+                            let bg = if cfg.active_indicator == IndicatorStyle::BackgroundGlow {
+                                pal.accent.with_alpha(0.32 * op)
+                            } else {
+                                pal.active_bg.scale_alpha(op)
+                            };
+                            fill_rounded_rect(dc, rect, btn_r, bg);
+                            stroke_rounded_rect(dc, rect.inset(0.5), (btn_r - 0.5).max(0.0), pal.border.scale_alpha(0.45 * op), 0.9);
+                        } else if hov {
+                            fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
+                        }
+
+                        // Icon with subtle hover scale lift
+                        let lift = if hov && cfg.hover_scale_animation { 1.6 } else { 0.0 };
+                        let draw_sz = icon_sz + lift * 1.4;
+                        let ix = if cfg.show_window_titles && it.is_running {
+                            rect.x + 8.0
                         } else {
-                            pal.active_bg.scale_alpha(op)
+                            rect.x + (rect.w - draw_sz) * 0.5
                         };
-                        fill_rounded_rect(dc, rect, btn_r, bg);
-                        stroke_rounded_rect(dc, rect.inset(0.5), (btn_r - 0.5).max(0.0), pal.border.scale_alpha(0.45 * op), 0.9);
-                    } else if hov {
-                        fill_rounded_rect(dc, rect, btn_r, pal.hover.scale_alpha(op));
-                    }
+                        let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - lift * 0.4;
+                        let icon_rect = RectF::new(ix, icon_y, draw_sz, draw_sz);
 
-                    // Icon with subtle hover scale lift
-                    let lift = if hov && cfg.hover_scale_animation { 1.6 } else { 0.0 };
-                    let draw_sz = icon_sz + lift * 1.4;
-                    let ix = if cfg.show_window_titles && it.is_running {
-                        rect.x + 8.0
-                    } else {
-                        rect.x + (rect.w - draw_sz) * 0.5
-                    };
-                    let icon_y = rect.y + (rect.h - draw_sz) * 0.5 - lift * 0.4;
-                    let icon_rect = RectF::new(ix, icon_y, draw_sz, draw_sz);
+                        if let Some(ref bmp) = it.icon {
+                            draw_icon_bitmap(dc, bmp, icon_rect, if it.is_minimized { 0.72 * op } else { op });
+                        } else {
+                            draw_glyph(dc, gfx, "\u{E737}", icon_rect, pal.text.scale_alpha(0.85 * op), 16.0);
+                        }
 
-                    if let Some(ref bmp) = it.icon {
-                        draw_icon_bitmap(dc, bmp, icon_rect, if it.is_minimized { 0.72 * op } else { op });
-                    } else {
-                        draw_glyph(dc, gfx, "\u{E737}", icon_rect, pal.text.scale_alpha(0.85 * op), 16.0);
-                    }
+                        if cfg.show_window_titles && it.is_running {
+                            draw_text(
+                                dc,
+                                gfx,
+                                &it.title,
+                                RectF::new(ix + draw_sz + 6.0, rect.y, rect.w - draw_sz - 16.0, rect.h),
+                                pal.text.scale_alpha(op),
+                                &pal.font_family,
+                                11.5,
+                                Weight::Normal,
+                                HAlign::Left,
+                                VAlign::Center,
+                                false,
+                            );
+                        }
 
-                    if cfg.show_window_titles && it.is_running {
-                        draw_text(
-                            dc,
-                            gfx,
-                            &it.title,
-                            RectF::new(ix + draw_sz + 6.0, rect.y, rect.w - draw_sz - 16.0, rect.h),
-                            pal.text.scale_alpha(op),
-                            &pal.font_family,
-                            11.5,
-                            Weight::Normal,
-                            HAlign::Left,
-                            VAlign::Center,
-                            false,
-                        );
-                    }
-
-                    // Running / Active indicator pill or dot
-                    if it.is_running {
-                        let ind_y = rect.y + rect.h - 3.5;
-                        match cfg.active_indicator {
-                            IndicatorStyle::Dot => {
-                                let col = if it.is_active { pal.accent } else { pal.muted };
-                                fill_circle(dc, rect.x + rect.w * 0.5, ind_y, if it.is_active { 2.4 } else { 1.8 }, col.scale_alpha(op));
-                            }
-                            IndicatorStyle::Underline => {
-                                let uw = if it.is_active { rect.w * 0.56 } else { 8.0 };
-                                let col = if it.is_active { pal.accent } else { pal.muted };
-                                fill_rounded_rect(dc, RectF::new(rect.x + (rect.w - uw) * 0.5, ind_y - 1.0, uw, 2.5), 1.25, col.scale_alpha(op));
-                            }
-                            _ => {
-                                let pw = if it.is_active { 14.0 } else { 5.5 };
-                                let col = if it.is_active { pal.accent } else { pal.muted };
-                                fill_rounded_rect(dc, RectF::new(rect.x + (rect.w - pw) * 0.5, ind_y - 1.2, pw, 2.8), 1.4, col.scale_alpha(op));
+                        // Running / Active indicator pill or dot
+                        if it.is_running {
+                            let ind_y = rect.y + rect.h - 3.5;
+                            match cfg.active_indicator {
+                                IndicatorStyle::Dot => {
+                                    let col = if it.is_active { pal.accent } else { pal.muted };
+                                    fill_circle(dc, rect.x + rect.w * 0.5, ind_y, if it.is_active { 2.4 } else { 1.8 }, col.scale_alpha(op));
+                                }
+                                IndicatorStyle::Underline => {
+                                    let uw = if it.is_active { rect.w * 0.56 } else { 8.0 };
+                                    let col = if it.is_active { pal.accent } else { pal.muted };
+                                    fill_rounded_rect(dc, RectF::new(rect.x + (rect.w - uw) * 0.5, ind_y - 1.0, uw, 2.5), 1.25, col.scale_alpha(op));
+                                }
+                                _ => {
+                                    let pw = if it.is_active { 14.0 } else { 5.5 };
+                                    let col = if it.is_active { pal.accent } else { pal.muted };
+                                    fill_rounded_rect(dc, RectF::new(rect.x + (rect.w - pw) * 0.5, ind_y - 1.2, pw, 2.8), 1.4, col.scale_alpha(op));
+                                }
                             }
                         }
                     }
 
                     hits.push(HitRegion { rect, action: act });
                     *cursor_x += iw + item_sp;
+                }
+
+                // Draw the dragged icon floating smoothly on top right under the cursor!
+                let items_end_x = (*cursor_x - item_sp).max(items_start_x + 34.0);
+                if let (Some(dv), Some((slot_r, it))) = (drag_visual, floating_drag) {
+                    let min_cx = items_start_x + slot_r.w * 0.5;
+                    let max_cx = (items_end_x - slot_r.w * 0.5).max(min_cx);
+                    let clamped_cx = dv.cursor_x_dip.clamp(min_cx, max_cx);
+                    let lift_r = RectF::new(
+                        clamped_cx - slot_r.w * 0.5,
+                        slot_r.y - 3.0,
+                        slot_r.w,
+                        slot_r.h,
+                    );
+                    fill_rounded_rect(dc, lift_r, btn_r + 1.0, pal.active_bg.scale_alpha(1.25 * op));
+                    stroke_rounded_rect(dc, lift_r.inset(0.5), btn_r, pal.accent.with_alpha(0.75 * op), 1.1);
+                    let draw_sz = icon_sz + 3.0;
+                    let icon_rect = RectF::new(
+                        lift_r.x + (lift_r.w - draw_sz) * 0.5,
+                        lift_r.y + (lift_r.h - draw_sz) * 0.5,
+                        draw_sz,
+                        draw_sz,
+                    );
+                    if let Some(ref bmp) = it.icon {
+                        draw_icon_bitmap(dc, bmp, icon_rect, op);
+                    } else {
+                        draw_glyph(dc, gfx, "\u{E737}", icon_rect, pal.text.scale_alpha(op), 16.0);
+                    }
                 }
                 *cursor_x += (sp - item_sp).max(0.0);
             }

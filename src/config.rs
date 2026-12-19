@@ -281,6 +281,7 @@ pub struct TaskbarConfig {
     pub widgets: Vec<WidgetConfig>,
     pub has_imported_windows_pins: bool,
     pub pinned_apps: Vec<PinnedAppEntry>,
+    pub custom_item_order: Vec<String>,
     pub app_rules: Vec<AppRuleEntry>,
     pub hotkeys: Vec<HotkeyBinding>,
 }
@@ -366,6 +367,7 @@ impl Default for TaskbarConfig {
             widgets: Self::create_default_widgets(),
             has_imported_windows_pins: false,
             pinned_apps: Vec::new(),
+            custom_item_order: Vec::new(),
             app_rules: vec![
                 AppRuleEntry { process_name: "cs2".to_string(), action: AppRuleAction::HideTaskbar, enabled: true },
                 AppRuleEntry { process_name: "VALORANT-Win64-Shipping".to_string(), action: AppRuleAction::HideTaskbar, enabled: true },

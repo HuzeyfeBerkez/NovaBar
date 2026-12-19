@@ -420,6 +420,22 @@ impl WindowTrackerService {
             }
         }
 
+        // Apply user's custom drag-and-drop order (works seamlessly across both pinned and running apps!)
+        if !cfg.custom_item_order.is_empty() {
+            let order_map: HashMap<String, usize> = cfg
+                .custom_item_order
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.to_lowercase(), i))
+                .collect();
+            let mut indexed: Vec<(usize, TaskbarItem)> = items.into_iter().enumerate().collect();
+            indexed.sort_by_key(|(orig_idx, item)| {
+                let custom = order_map.get(&item.key.to_lowercase()).copied();
+                (custom.unwrap_or(usize::MAX), *orig_idx)
+            });
+            items = indexed.into_iter().map(|(_, it)| it).collect();
+        }
+
         items
     }
 }
