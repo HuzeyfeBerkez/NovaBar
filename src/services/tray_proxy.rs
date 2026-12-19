@@ -308,6 +308,14 @@ impl TrayProxyService {
         }
     }
 
+    pub fn rebroadcast_taskbar_created(&self) {
+        if !self.proxy_hwnd.is_invalid() {
+            unsafe {
+                let _ = SendNotifyMessageW(HWND_BROADCAST, self.taskbar_created_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn get_running_tray_apps(&self) -> Vec<BackgroundTrayApp> {
         let ignored: HashSet<&str> = [
             "explorer", "novabar", "svchost", "rundll32", "dllhost", "sihost", "ctfmon",

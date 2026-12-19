@@ -117,7 +117,9 @@ impl AppController {
         let gfx = GfxContext::new()?;
         let cfg = config::load_or_create_config();
         let last_startup_reg = cfg.run_at_startup;
-        config::apply_startup_registry(cfg.run_at_startup);
+        // Apply startup registration asynchronously so cold boot never waits for schtasks.exe!
+        let startup_flag = cfg.run_at_startup;
+        std::thread::spawn(move || config::apply_startup_registry(startup_flag));
 
         DockWindow::register(dock_wnd_proc);
         let context_menu = GlassContextMenu::new(ctx_backdrop_proc, ctx_menu_proc);
@@ -180,11 +182,7 @@ impl AppController {
         app.render_all_docks();
         app.start_pin_watcher_thread();
 
-        if let Some(b) = brightness::try_get_brightness(app.primary_hwnd) {
-            app.brightness_supported = true;
-            app.brightness_percent = b;
-        }
-
+        // Skip blocking DDC/CI I2C probe on cold startup (~400ms saved!) — brightness is queried on demand when Control Center opens
         win32::trim_working_set();
         Ok(app)
     }
@@ -512,6 +510,10 @@ impl AppController {
         self.slow_tick_count += 1;
         if self.slow_tick_count == 3 {
             win32::trim_working_set();
+        }
+        if self.slow_tick_count == 6 {
+            // Re-broadcast TaskbarCreated once after logon boot finishes so late-starting tray apps register cleanly
+            self.tray_proxy.rebroadcast_taskbar_created();
         }
 
         // Evaluate fullscreen & Zero-Overhead Game Freeze Mode
