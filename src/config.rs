@@ -2,14 +2,27 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::core::{GUID, PCWSTR, PSTR, PWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
-use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::Win32::UI::Shell::{
+    IContextMenu, IShellFolder, IShellItem2, IShellLinkW, SHBindToParent, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHParseDisplayName, ShellLink, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    GCS_VERBW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, SW_SHOWNORMAL,
+};
 
 macro_rules! int_enum {
     ($name:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
@@ -593,71 +606,516 @@ pub fn apply_startup_registry(enable: bool) {
     }
 }
 
-pub fn sync_windows_pinned_apps(cfg: &mut TaskbarConfig) -> bool {
-    cfg.has_imported_windows_pins = true;
-    let mut changed = false;
-    let pinned_dir = windows_pinned_folder();
+/// Computes a unified app key shared between pinned entries and running windows.
+/// Handles Squirrel/Electron launchers (`Update.exe --processStart Discord.exe` -> `"discord"`),
+/// Store/UWP apps (`shell:AppsFolder\<AUMID>`), and standard executables.
+pub fn canonical_pin_key(exe_path: &str, args: &str, fallback_name: &str) -> String {
+    let trimmed = exe_path.trim();
+    if trimmed.to_ascii_lowercase().starts_with("shell:") {
+        return trimmed.to_lowercase();
+    }
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            let stem_low = stem.to_lowercase();
+            // Squirrel / Electron launcher shortcuts (Discord, Slack, Teams, GitHub Desktop, etc.)
+            if stem_low == "update" || stem_low == "squirrel" {
+                if let Some(target_app) = extract_process_start_target(args) {
+                    return target_app;
+                }
+                if !fallback_name.trim().is_empty() {
+                    return fallback_name.trim().to_lowercase();
+                }
+            }
+            return stem_low;
+        }
+        return trimmed.to_lowercase();
+    }
+    fallback_name.trim().to_lowercase()
+}
 
+fn extract_process_start_target(args: &str) -> Option<String> {
+    let lower = args.to_ascii_lowercase();
+    let idx = lower.find("--processstart")?;
+    let rest = args[idx + "--processstart".len()..].trim_start();
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let token = if let Some(after_q) = rest.strip_prefix('"') {
+        after_q.split('"').next().unwrap_or("")
+    } else {
+        rest.split_whitespace().next().unwrap_or("")
+    };
+    let stem = Path::new(token)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(token)
+        .trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_lowercase())
+    }
+}
+
+/// Resolves a file, shortcut (`.lnk`), or folder dropped onto NovaBar from File Explorer / Desktop.
+/// Returns `Some(PinnedAppEntry)` for pinnable items (`.exe`, `.lnk`, `.url`, `.bat`, `.cmd`,
+/// `.appref-ms`, `.msc`, or directories), or `None` for regular documents.
+pub fn resolve_dropped_path(path: &Path) -> Option<PinnedAppEntry> {
+    if !path.exists() {
+        return None;
+    }
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let windows_explorer_exe = PathBuf::from(&win_dir).join("explorer.exe").to_string_lossy().to_string();
+    let windows_explorer_exe = PathBuf::from(&win_dir)
+        .join("explorer.exe")
+        .to_string_lossy()
+        .to_string();
 
+    if path.is_dir() {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Folder")
+            .to_string();
+        return Some(PinnedAppEntry {
+            name,
+            executable_path: path.to_string_lossy().to_string(),
+            arguments: String::new(),
+            working_directory: String::new(),
+            custom_icon_path: None,
+            from_windows_sync: false,
+        });
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "lnk" {
+        return resolve_lnk_to_pinned_entry(path, &windows_explorer_exe, false);
+    }
+
+    if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "url" | "appref-ms" | "msc") {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App")
+            .to_string();
+        let wd = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Some(PinnedAppEntry {
+            name,
+            executable_path: path.to_string_lossy().to_string(),
+            arguments: String::new(),
+            working_directory: wd,
+            custom_icon_path: None,
+            from_windows_sync: false,
+        });
+    }
+
+    None
+}
+
+fn resolve_lnk_to_pinned_entry(
+    lnk_path: &Path,
+    windows_explorer_exe: &str,
+    from_windows_sync: bool,
+) -> Option<PinnedAppEntry> {
+    let mut lnk_name = lnk_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_string();
+    let resolved = resolve_shortcut(lnk_path);
+    let mut target = resolved.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+    let args = resolved.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+    let work_dir = resolved.as_ref().map(|r| r.2.clone()).unwrap_or_default();
+
+    if target.trim().is_empty() || !Path::new(&target).exists() {
+        if lnk_name.eq_ignore_ascii_case("File Explorer")
+            || lnk_name.eq_ignore_ascii_case("Dosya Gezgini")
+            || lnk_name.eq_ignore_ascii_case("Windows Explorer")
+        {
+            target = windows_explorer_exe.to_string();
+            lnk_name = "File Explorer".to_string();
+        } else if let Some(aumid) = read_shell_item_aumid_from_path(lnk_path) {
+            if aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+                target = windows_explorer_exe.to_string();
+                lnk_name = "File Explorer".to_string();
+            } else {
+                target = format!("shell:AppsFolder\\{}", aumid);
+            }
+        } else if lnk_path.exists() {
+            target = lnk_path.to_string_lossy().to_string();
+        }
+    }
+
+    if target.trim().is_empty() {
+        return None;
+    }
+    if !target.to_ascii_lowercase().starts_with("shell:") && !Path::new(&target).exists() {
+        return None;
+    }
+
+    Some(PinnedAppEntry {
+        name: lnk_name,
+        executable_path: target,
+        arguments: args,
+        working_directory: work_dir,
+        custom_icon_path: None,
+        from_windows_sync,
+    })
+}
+
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+fn read_shell_item_aumid_from_path(path: &Path) -> Option<String> {
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let out = (|| -> Option<String> {
+            let wide = to_wide(&path.to_string_lossy());
+            let item: IShellItem2 =
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+            let s = item.GetString(&PKEY_APPUSERMODEL_ID).ok()?;
+            let text = pwstr_to_string(s);
+            CoTaskMemFree(Some(s.0 as *const _));
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        })();
+        if hr_init.is_ok() {
+            CoUninitialize();
+        }
+        out
+    }
+}
+
+/// Reads Windows' authoritative pinned taskbar list by merging:
+/// 1. Live `.lnk` files currently on disk in `%APPDATA%\...\User Pinned\TaskBar\` (Explorer creates/deletes
+///    these IMMEDIATELY when the user clicks "Pin to taskbar" / "Unpin from taskbar" on any Win32 app,
+///    even before flushing `Taskband\Favorites` to the registry!).
+/// 2. `HKCU\...\Explorer\Taskband\Favorites` PIDLs (preserves Windows' exact pin order AND includes
+///    Microsoft Store / UWP apps that don't create `.lnk` files, while skipping stale `.lnk` PIDLs
+///    whose file was already deleted on disk!).
+pub fn read_windows_taskbar_pins() -> Vec<PinnedAppEntry> {
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let windows_explorer_exe = PathBuf::from(&win_dir)
+        .join("explorer.exe")
+        .to_string_lossy()
+        .to_string();
+
+    // 1. Read all live `.lnk` files on disk in User Pinned\TaskBar
+    let pinned_dir = windows_pinned_folder();
+    let mut disk_lnks: Vec<(std::time::SystemTime, String, PinnedAppEntry)> = Vec::new();
+    let mut live_lnk_keys: HashSet<String> = HashSet::new();
     if pinned_dir.exists() {
-        let mut lnk_files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&pinned_dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-                    let ct = e.metadata().and_then(|m| m.created()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    lnk_files.push((ct, p));
+                if p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                {
+                    let ct = e
+                        .metadata()
+                        .and_then(|m| m.created())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if let Some(entry) =
+                        resolve_lnk_to_pinned_entry(&p, &windows_explorer_exe, true)
+                    {
+                        let k = canonical_pin_key(
+                            &entry.executable_path,
+                            &entry.arguments,
+                            &entry.name,
+                        );
+                        live_lnk_keys.insert(k.clone());
+                        disk_lnks.push((ct, k, entry));
+                    }
                 }
             }
         }
-        lnk_files.sort_by_key(|(t, _)| *t);
+        disk_lnks.sort_by_key(|(t, _, _)| *t);
+    }
 
-        let mut win_pins: Vec<PinnedAppEntry> = Vec::new();
-        for (_, lnk_path) in lnk_files {
-            let mut lnk_name = lnk_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Uygulama")
-                .to_string();
-            let resolved = resolve_shortcut(&lnk_path);
-            let mut target = resolved.as_ref().map(|r| r.0.clone()).unwrap_or_default();
-            let args = resolved.as_ref().map(|r| r.1.clone()).unwrap_or_default();
-            let work_dir = resolved.as_ref().map(|r| r.2.clone()).unwrap_or_default();
+    let mut merged: Vec<PinnedAppEntry> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
 
-            if target.trim().is_empty() || !Path::new(&target).exists() {
-                if lnk_name.eq_ignore_ascii_case("File Explorer")
-                    || lnk_name.eq_ignore_ascii_case("Dosya Gezgini")
-                    || lnk_name.eq_ignore_ascii_case("Windows Explorer")
-                {
-                    target = windows_explorer_exe.clone();
-                    lnk_name = "Dosya Gezgini".to_string();
-                } else {
-                    target = lnk_path.to_string_lossy().to_string();
+    // 2. Pull ordered pins from Taskband\Favorites (keeping live Win32 pins + all Store/UWP pins)
+    if let Some(reg_pins) = read_taskband_favorites(&windows_explorer_exe) {
+        for entry in reg_pins {
+            let k = canonical_pin_key(&entry.executable_path, &entry.arguments, &entry.name);
+            let is_store_app = entry
+                .executable_path
+                .to_ascii_lowercase()
+                .starts_with("shell:");
+            // Keep if it's a Store/UWP app OR its `.lnk` still exists on disk right now!
+            if (is_store_app || live_lnk_keys.contains(&k)) && seen_keys.insert(k) {
+                merged.push(entry);
+            }
+        }
+    }
+
+    // 3. Append any newly pinned `.lnk` on disk that Explorer hasn't flushed to Taskband\Favorites yet!
+    for (_, k, entry) in disk_lnks {
+        if seen_keys.insert(k) {
+            merged.push(entry);
+        }
+    }
+
+    merged
+}
+
+fn read_taskband_favorites(windows_explorer_exe: &str) -> Option<Vec<PinnedAppEntry>> {
+    let bytes = unsafe {
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+        let val_name = to_wide("Favorites");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut len: u32 = 0;
+        let mut ty = REG_VALUE_TYPE::default();
+        let q1 = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut len),
+        );
+        let mut buf = Vec::new();
+        if q1.is_ok() && ty == REG_BINARY && len > 0 && len < 2 * 1024 * 1024 {
+            buf.resize(len as usize, 0u8);
+            let mut read_len = len;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr()),
+                Some(&mut read_len),
+            )
+            .is_err()
+            {
+                buf.clear();
+            } else {
+                buf.truncate(read_len as usize);
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        buf
+    };
+
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let flag = bytes[i];
+            i += 1;
+            if flag == 0xFF {
+                break;
+            }
+            if i + 4 > bytes.len() {
+                break;
+            }
+            let pidl_len = u32::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+            ]) as usize;
+            i += 4;
+            if pidl_len == 0 || i + pidl_len > bytes.len() {
+                break;
+            }
+            let pidl_slice = &bytes[i..i + pidl_len];
+            i += pidl_len;
+
+            if let Some(entry) = parse_taskband_pidl(pidl_slice, windows_explorer_exe) {
+                let k = canonical_pin_key(&entry.executable_path, &entry.arguments, &entry.name);
+                if seen_keys.insert(k) {
+                    out.push(entry);
                 }
             }
+        }
+        if hr_init.is_ok() {
+            CoUninitialize();
+        }
+    }
 
-            if target.trim().is_empty() || !Path::new(&target).exists() {
-                continue;
+    Some(out)
+}
+
+unsafe fn parse_taskband_pidl(
+    pidl_bytes: &[u8],
+    windows_explorer_exe: &str,
+) -> Option<PinnedAppEntry> {
+    let pidl = pidl_bytes.as_ptr() as *const ITEMIDLIST;
+    let item: IShellItem2 = SHCreateItemFromIDList(pidl).ok()?;
+
+    let display_name = item
+        .GetDisplayName(SIGDN_NORMALDISPLAY)
+        .ok()
+        .map(|p| {
+            let s = pwstr_to_string(p);
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        })
+        .unwrap_or_default();
+
+    // 1. Classic filesystem .lnk / .exe path
+    if let Ok(fs_p) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+        let fs_path = pwstr_to_string(fs_p);
+        CoTaskMemFree(Some(fs_p.0 as *const _));
+        let p = Path::new(&fs_path);
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            if let Some(mut entry) = resolve_lnk_to_pinned_entry(p, windows_explorer_exe, true) {
+                if !display_name.trim().is_empty() && entry.name.eq_ignore_ascii_case("App") {
+                    entry.name = display_name;
+                }
+                return Some(entry);
             }
-            if win_pins.iter().any(|p| p.executable_path.eq_ignore_ascii_case(&target)) {
-                continue;
-            }
-            win_pins.push(PinnedAppEntry {
-                name: lnk_name,
-                executable_path: target,
-                arguments: args,
-                working_directory: work_dir,
+        } else if p.exists() {
+            let name = if !display_name.trim().is_empty() {
+                display_name
+            } else {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_string()
+            };
+            let wd = p
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+            return Some(PinnedAppEntry {
+                name,
+                executable_path: fs_path,
+                arguments: String::new(),
+                working_directory: wd,
                 custom_icon_path: None,
                 from_windows_sync: true,
             });
         }
+    }
 
+    // 2. Packaged Store / UWP AppUserModelId (WhatsApp, Terminal, Calculator, Spotify Store, etc.)
+    let aumid = item
+        .GetString(&PKEY_APPUSERMODEL_ID)
+        .ok()
+        .map(|p| {
+            let s = pwstr_to_string(p);
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        })
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+                .ok()
+                .map(|p| {
+                    let s = pwstr_to_string(p);
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("::{"))
+        })?;
+
+    if aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+        return Some(PinnedAppEntry {
+            name: if !display_name.trim().is_empty() {
+                display_name
+            } else {
+                "File Explorer".to_string()
+            },
+            executable_path: windows_explorer_exe.to_string(),
+            arguments: String::new(),
+            working_directory: String::new(),
+            custom_icon_path: None,
+            from_windows_sync: true,
+        });
+    }
+
+    let shell_path = if aumid.to_ascii_lowercase().starts_with("shell:") {
+        aumid
+    } else {
+        format!("shell:AppsFolder\\{}", aumid)
+    };
+    let name = if !display_name.trim().is_empty() {
+        display_name
+    } else {
+        "App".to_string()
+    };
+
+    Some(PinnedAppEntry {
+        name,
+        executable_path: shell_path,
+        arguments: String::new(),
+        working_directory: String::new(),
+        custom_icon_path: None,
+        from_windows_sync: true,
+    })
+}
+
+/// Synchronizes Windows' pinned taskbar list on startup.
+pub fn sync_windows_pinned_apps(cfg: &mut TaskbarConfig) -> bool {
+    cfg.has_imported_windows_pins = true;
+    let mut changed = false;
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let windows_explorer_exe = PathBuf::from(&win_dir)
+        .join("explorer.exe")
+        .to_string_lossy()
+        .to_string();
+
+    let win_pins = read_windows_taskbar_pins();
+    if !win_pins.is_empty() {
         for wp in &win_pins {
-            if let Some(existing) = cfg.pinned_apps.iter_mut().find(|p| p.executable_path.eq_ignore_ascii_case(&wp.executable_path)) {
+            let wp_key = canonical_pin_key(&wp.executable_path, &wp.arguments, &wp.name);
+            if let Some(existing) = cfg.pinned_apps.iter_mut().find(|p| {
+                canonical_pin_key(&p.executable_path, &p.arguments, &p.name) == wp_key
+                    || p.executable_path.eq_ignore_ascii_case(&wp.executable_path)
+            }) {
                 if !existing.from_windows_sync {
                     existing.from_windows_sync = true;
+                    changed = true;
+                }
+                // Upgrade stale .lnk fallback to resolved target if available now
+                if existing.executable_path.to_ascii_lowercase().ends_with(".lnk")
+                    && !wp.executable_path.to_ascii_lowercase().ends_with(".lnk")
+                {
+                    existing.executable_path = wp.executable_path.clone();
+                    existing.arguments = wp.arguments.clone();
+                    existing.working_directory = wp.working_directory.clone();
+                    changed = true;
                 }
             } else {
                 cfg.pinned_apps.push(wp.clone());
@@ -665,9 +1123,15 @@ pub fn sync_windows_pinned_apps(cfg: &mut TaskbarConfig) -> bool {
             }
         }
 
-        let win_set: HashSet<String> = win_pins.iter().map(|w| w.executable_path.to_lowercase()).collect();
+        let win_set: HashSet<String> = win_pins
+            .iter()
+            .map(|w| canonical_pin_key(&w.executable_path, &w.arguments, &w.name))
+            .collect();
         let before = cfg.pinned_apps.len();
-        cfg.pinned_apps.retain(|p| !p.from_windows_sync || win_set.contains(&p.executable_path.to_lowercase()));
+        cfg.pinned_apps.retain(|p| {
+            !p.from_windows_sync
+                || win_set.contains(&canonical_pin_key(&p.executable_path, &p.arguments, &p.name))
+        });
         if cfg.pinned_apps.len() != before {
             changed = true;
         }
@@ -675,7 +1139,7 @@ pub fn sync_windows_pinned_apps(cfg: &mut TaskbarConfig) -> bool {
 
     if cfg.pinned_apps.is_empty() && Path::new(&windows_explorer_exe).exists() {
         cfg.pinned_apps.push(PinnedAppEntry {
-            name: "Dosya Gezgini".to_string(),
+            name: "File Explorer".to_string(),
             executable_path: windows_explorer_exe,
             arguments: String::new(),
             working_directory: String::new(),
@@ -686,6 +1150,170 @@ pub fn sync_windows_pinned_apps(cfg: &mut TaskbarConfig) -> bool {
     }
 
     changed
+}
+
+/// Diff-aware live sync called whenever Windows' `Taskband\Favorites` or `User Pinned\TaskBar` changes:
+/// - Any app newly pinned in Windows ("Pin to taskbar") is immediately added to NovaBar.
+/// - Any app unpinned in Windows ("Unpin from taskbar") is immediately removed from NovaBar.
+/// - Preserves apps manually dragged onto NovaBar AND prevents unpinned-in-NovaBar apps from bouncing back.
+pub fn sync_windows_pinned_apps_live(
+    cfg: &mut TaskbarConfig,
+    prev_win_keys: &mut HashSet<String>,
+) -> bool {
+    let win_pins = read_windows_taskbar_pins();
+    let new_win_keys: HashSet<String> = win_pins
+        .iter()
+        .map(|w| canonical_pin_key(&w.executable_path, &w.arguments, &w.name))
+        .collect();
+
+    if prev_win_keys.is_empty() {
+        *prev_win_keys = new_win_keys;
+        return sync_windows_pinned_apps(cfg);
+    }
+
+    let mut changed = false;
+
+    // 1. Newly pinned in Windows -> add immediately to NovaBar!
+    for wp in &win_pins {
+        let k = canonical_pin_key(&wp.executable_path, &wp.arguments, &wp.name);
+        if !prev_win_keys.contains(&k) {
+            if let Some(existing) = cfg.pinned_apps.iter_mut().find(|p| {
+                canonical_pin_key(&p.executable_path, &p.arguments, &p.name) == k
+            }) {
+                existing.from_windows_sync = true;
+                existing.executable_path = wp.executable_path.clone();
+                existing.arguments = wp.arguments.clone();
+                existing.working_directory = wp.working_directory.clone();
+            } else {
+                cfg.pinned_apps.push(wp.clone());
+            }
+            changed = true;
+        }
+    }
+
+    // 2. Unpinned in Windows -> remove immediately from NovaBar!
+    for old_k in prev_win_keys.iter() {
+        if !new_win_keys.contains(old_k) {
+            let before = cfg.pinned_apps.len();
+            cfg.pinned_apps.retain(|p| {
+                canonical_pin_key(&p.executable_path, &p.arguments, &p.name) != *old_k
+            });
+            if cfg.pinned_apps.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    *prev_win_keys = new_win_keys;
+    changed
+}
+
+/// Invokes Windows' real Shell `IContextMenu` `"taskbarunpin"` verb on the matching shortcut in
+/// `User Pinned\TaskBar` so unpinning from NovaBar unpins natively from Windows Taskbar too.
+pub fn unpin_from_windows_taskbar_async(exe_path: String, args: String, app_name: String) {
+    std::thread::spawn(move || {
+        let target_key = canonical_pin_key(&exe_path, &args, &app_name);
+        let pinned_dir = windows_pinned_folder();
+        let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let windows_explorer_exe = PathBuf::from(&win_dir)
+            .join("explorer.exe")
+            .to_string_lossy()
+            .to_string();
+
+        if let Ok(entries) = fs::read_dir(&pinned_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(resolved) =
+                    resolve_lnk_to_pinned_entry(&p, &windows_explorer_exe, true)
+                {
+                    let k = canonical_pin_key(
+                        &resolved.executable_path,
+                        &resolved.arguments,
+                        &resolved.name,
+                    );
+                    if k == target_key {
+                        invoke_shell_context_verb(&p, "taskbarunpin");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn invoke_shell_context_verb(path: &Path, target_verb: &str) {
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let wide = to_wide(&path.to_string_lossy());
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
+            && !pidl.is_null()
+        {
+            let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            if let Ok(folder) =
+                SHBindToParent::<IShellFolder>(pidl, Some(&mut child_pidl))
+            {
+                if !child_pidl.is_null() {
+                    let children = [child_pidl as *const ITEMIDLIST];
+                    if let Ok(ctx) =
+                        folder.GetUIObjectOf::<_, IContextMenu>(HWND::default(), &children, None)
+                    {
+                        if let Ok(hmenu) = CreatePopupMenu() {
+                            if ctx.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL).is_ok() {
+                                let count = GetMenuItemCount(hmenu);
+                                for i in 0..count {
+                                    let cmd_id = GetMenuItemID(hmenu, i);
+                                    if cmd_id == u32::MAX || cmd_id < 1 {
+                                        continue;
+                                    }
+                                    let mut verb_buf = [0u16; 128];
+                                    if ctx
+                                        .GetCommandString(
+                                            (cmd_id - 1) as usize,
+                                            GCS_VERBW,
+                                            None,
+                                            PSTR(verb_buf.as_mut_ptr() as *mut u8),
+                                            verb_buf.len() as u32,
+                                        )
+                                        .is_ok()
+                                    {
+                                        let verb = from_wide(&verb_buf);
+                                        if verb.eq_ignore_ascii_case(target_verb) {
+                                            let cmi = CMINVOKECOMMANDINFO {
+                                                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>()
+                                                    as u32,
+                                                hwnd: HWND::default(),
+                                                lpVerb: windows::core::PCSTR(
+                                                    (cmd_id - 1) as usize as *const u8,
+                                                ),
+                                                nShow: SW_SHOWNORMAL.0,
+                                                ..Default::default()
+                                            };
+                                            let _ = ctx.InvokeCommand(&cmi);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = DestroyMenu(hmenu);
+                        }
+                    }
+                }
+            }
+            CoTaskMemFree(Some(pidl as *const _));
+        }
+        if hr_init.is_ok() {
+            CoUninitialize();
+        }
+    }
 }
 
 fn resolve_shortcut(lnk: &Path) -> Option<(String, String, String)> {

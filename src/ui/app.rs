@@ -1,8 +1,10 @@
 use crate::config::{self, to_wide, BarWidthMode, TaskbarConfig};
 use crate::gfx::d2d::GfxContext;
+use crate::gfx::surface;
 use crate::i18n::t;
 use crate::services::fullscreen::FullscreenService;
 use crate::services::genie::WindowGenieAnimator;
+use crate::services::jumplist;
 use crate::services::native_taskbar::NativeTaskbarService;
 use crate::services::tray_proxy::{BackgroundTrayApp, TrayProxyService};
 use crate::services::window_tracker::{
@@ -14,23 +16,29 @@ use crate::ui::flyouts::{FlyoutAction, FlyoutData, FlyoutHost, FlyoutKind};
 use crate::ui::preview::{PreviewAction, WindowPreviewHost};
 use crate::ui::settings::SettingsWindow;
 use crate::ui::spotlight::{copy_text_to_clipboard, SpotlightAction, SpotlightHost};
-use crate::ui::{hiword_i16, loword_i16};
+use crate::ui::{create_controller_window, hiword_i16, loword_i16, register_window_class};
 use crate::win32;
 use crate::win32::audio::{self, AppAudioSession, AudioDeviceInfo};
 use crate::win32::brightness;
 use crate::win32::media::MediaController;
 use crate::win32::radios::{self, BatteryInfo, CpuSampler, NetworkInfo, RadioSnapshot, SystemMetrics};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Devices::Radios::RadioKind;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -38,15 +46,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, TME_LEAVE,
     TRACKMOUSEEVENT,
 };
+use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DeregisterShellHookWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
-    MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, DispatchMessageW, GetMessageW,
+    KillTimer, PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
+    HSHELL_WINDOWDESTROYED, MA_NOACTIVATE, MSG, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
+
+const CONTROLLER_CLASS: &str = "NovaBar_Controller_Rust";
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
 
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
 const HSHELL_FLASH: u32 = 0x8006;
@@ -122,8 +135,10 @@ pub struct AppController {
     cpu_sampler: CpuSampler,
 
     docks: Vec<DockWindow>,
+    controller_hwnd: HWND,
     primary_hwnd: HWND,
     shell_hook_msg: u32,
+    taskbar_created_msg: u32,
     items: Vec<TaskbarItem>,
     manual_hidden: bool,
     all_hidden_idle: bool,
@@ -156,6 +171,7 @@ pub struct AppController {
     spotlight: SpotlightHost,
     settings: SettingsWindow,
     drag: Option<DockDragState>,
+    last_windows_pin_keys: HashSet<String>,
 }
 
 impl AppController {
@@ -170,6 +186,9 @@ impl AppController {
         }
         let last_startup_reg = cfg.run_at_startup;
 
+        register_window_class(CONTROLLER_CLASS, controller_wnd_proc);
+        let controller_hwnd = create_controller_window(CONTROLLER_CLASS).unwrap_or_default();
+
         DockWindow::register(dock_wnd_proc);
         let context_menu = GlassContextMenu::new(ctx_backdrop_proc, ctx_menu_proc);
         let flyout = FlyoutHost::new(flyout_wnd_proc);
@@ -179,6 +198,8 @@ impl AppController {
 
         let shell_msg_w = to_wide("SHELLHOOK");
         let shell_hook_msg = unsafe { RegisterWindowMessageW(PCWSTR(shell_msg_w.as_ptr())) };
+        let tb_created_w = to_wide("TaskbarCreated");
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_created_w.as_ptr())) };
 
         let (vol, muted) = audio::get_master_volume();
         let initial_net = radios::query_network_info();
@@ -213,8 +234,10 @@ impl AppController {
             bg_status,
             cpu_sampler: CpuSampler::new(),
             docks: Vec::new(),
+            controller_hwnd,
             primary_hwnd: HWND::default(),
             shell_hook_msg,
+            taskbar_created_msg,
             items: Vec::new(),
             manual_hidden: false,
             all_hidden_idle: false,
@@ -244,8 +267,13 @@ impl AppController {
             spotlight,
             settings,
             drag: None,
+            last_windows_pin_keys: config::read_windows_taskbar_pins()
+                .iter()
+                .map(|p| config::canonical_pin_key(&p.executable_path, &p.arguments, &p.name))
+                .collect(),
         };
 
+        app.init_controller_window();
         app.rebuild_docks();
         app.tray_proxy.start();
         app.window_tracker.start_hooks();
@@ -262,6 +290,46 @@ impl AppController {
     }
 
     fn start_pin_watcher_thread(&self) {
+        // 1. Watch Windows' authoritative Taskband registry key (catches EVERY "Pin to taskbar" /
+        //    "Unpin from taskbar" action in Windows — BOTH Win32 apps AND Microsoft Store/UWP apps!)
+        std::thread::spawn(move || {
+            let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+            unsafe {
+                let mut hkey = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    0,
+                    KEY_NOTIFY,
+                    &mut hkey,
+                )
+                .is_err()
+                {
+                    return;
+                }
+                loop {
+                    let res = RegNotifyChangeKeyValue(
+                        hkey,
+                        false,
+                        REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME,
+                        None,
+                        false,
+                    );
+                    if res.is_ok() {
+                        // Wait for Explorer to finish flushing Favorites + .lnk before syncing
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        PIN_FOLDER_DIRTY.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        PIN_FOLDER_DIRTY.store(true, Ordering::Relaxed);
+                    } else {
+                        break;
+                    }
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        });
+
+        // 2. Also watch User Pinned\TaskBar folder for direct .lnk changes
         let dir = config::windows_pinned_folder();
         if !dir.exists() {
             return;
@@ -282,8 +350,11 @@ impl AppController {
                 loop {
                     let wait = WaitForSingleObject(handle, u32::MAX);
                     if wait.0 == 0 {
-                        PIN_FOLDER_DIRTY.store(true, Ordering::Relaxed);
+                        // Debounce BEFORE marking dirty so Explorer finishes writing the .lnk file
                         std::thread::sleep(std::time::Duration::from_millis(350));
+                        PIN_FOLDER_DIRTY.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(650));
+                        PIN_FOLDER_DIRTY.store(true, Ordering::Relaxed);
                         if FindNextChangeNotification(handle).is_err() {
                             break;
                         }
@@ -296,20 +367,89 @@ impl AppController {
         });
     }
 
+    fn init_controller_window(&self) {
+        if self.controller_hwnd.is_invalid() {
+            return;
+        }
+        unsafe {
+            let _ = RegisterShellHookWindow(self.controller_hwnd);
+            let _ = RegisterHotKey(
+                self.controller_hwnd,
+                HK_TOGGLE_BAR,
+                HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+                'B' as u32,
+            );
+            let _ = RegisterHotKey(
+                self.controller_hwnd,
+                HK_OPEN_SETTINGS,
+                HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+                'N' as u32,
+            );
+            let _ = RegisterHotKey(
+                self.controller_hwnd,
+                HK_EXIT_RESTORE,
+                HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
+                'T' as u32,
+            );
+            self.sync_spotlight_hotkey();
+            let _ = SetTimer(self.controller_hwnd, TIMER_FAST, 120, None);
+            let _ = SetTimer(self.controller_hwnd, TIMER_SLOW, 1000, None);
+        }
+    }
+
+    /// Bulletproof recovery after GPU driver updates (NVIDIA/AMD/Intel), Win+Ctrl+Shift+B, TDR,
+    /// display hotplug, or DWM/Explorer restarts. Tears down stale GPU surfaces, recreates GfxContext
+    /// on the fresh adapter, rebuilds all docks, and re-applies native taskbar hiding once docks are live.
+    fn recover_gpu_and_rebuild(&mut self, force_recreate_gfx: bool) {
+        let need_gfx =
+            force_recreate_gfx || self.gfx.is_device_lost() || surface::take_device_lost();
+        let was_settings_open = !self.settings.hwnd.is_invalid();
+
+        self.set_anim_timer(false);
+        self.set_eq_timer(false);
+        self.genie.stop();
+        self.flyout.destroy_immediately();
+        self.context_menu.destroy_immediately();
+        self.preview.destroy_immediately();
+        self.spotlight.destroy_immediately();
+        self.settings.close_immediately();
+        self.drag = None;
+        self.docks.clear();
+        self.primary_hwnd = HWND::default();
+
+        if need_gfx {
+            match GfxContext::new() {
+                Ok(fresh) => {
+                    self.gfx = fresh;
+                }
+                Err(_) => {
+                    // Driver is still mid-reinstall; TIMER_SLOW on controller_hwnd will retry in 1s.
+                    return;
+                }
+            }
+        }
+
+        self.rebuild_docks();
+        if self.docks.is_empty() {
+            // Monitor/GPU still resetting; TIMER_SLOW will retry automatically in 1s.
+            return;
+        }
+
+        self.fullscreen.evaluate(&self.cfg);
+        self.apply_fullscreen_visibility();
+        self.apply_native_taskbar_and_work_area();
+        self.window_tracker.refresh_now(&self.cfg);
+        self.items = self.window_tracker.build_combined_items(&self.cfg);
+        self.render_all_docks();
+        if was_settings_open {
+            self.settings.open(&self.gfx, &self.cfg);
+        }
+        self.ensure_anim_timer();
+    }
+
     fn rebuild_docks(&mut self) {
         self.set_anim_timer(false);
         self.set_eq_timer(false);
-        if !self.primary_hwnd.is_invalid() {
-            unsafe {
-                let _ = DeregisterShellHookWindow(self.primary_hwnd);
-                let _ = UnregisterHotKey(self.primary_hwnd, HK_TOGGLE_BAR);
-                let _ = UnregisterHotKey(self.primary_hwnd, HK_OPEN_SETTINGS);
-                let _ = UnregisterHotKey(self.primary_hwnd, HK_EXIT_RESTORE);
-                let _ = UnregisterHotKey(self.primary_hwnd, HK_SPOTLIGHT);
-                let _ = KillTimer(self.primary_hwnd, TIMER_FAST);
-                let _ = KillTimer(self.primary_hwnd, TIMER_SLOW);
-            }
-        }
         self.docks.clear();
         self.primary_hwnd = HWND::default();
 
@@ -339,52 +479,12 @@ impl AppController {
                 self.docks.push(dock);
             }
         }
-
-        if !self.primary_hwnd.is_invalid() {
-            unsafe {
-                let _ = RegisterShellHookWindow(self.primary_hwnd);
-                let _ = RegisterHotKey(
-                    self.primary_hwnd,
-                    HK_TOGGLE_BAR,
-                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
-                    'B' as u32,
-                );
-                let _ = RegisterHotKey(
-                    self.primary_hwnd,
-                    HK_OPEN_SETTINGS,
-                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
-                    'N' as u32,
-                );
-                let _ = RegisterHotKey(
-                    self.primary_hwnd,
-                    HK_EXIT_RESTORE,
-                    HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
-                    'T' as u32,
-                );
-                if self.cfg.enable_spotlight {
-                    let ok = RegisterHotKey(
-                        self.primary_hwnd,
-                        HK_SPOTLIGHT,
-                        HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
-                        0x20, // Win+Alt+Space (zero conflict with Ctrl+Alt+Space, Alt+Space, Win+Space, Alt+Shift!)
-                    )
-                    .is_ok();
-                    if !ok {
-                        let _ = RegisterHotKey(
-                            self.primary_hwnd,
-                            HK_SPOTLIGHT,
-                            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
-                            'K' as u32,
-                        );
-                    }
-                }
-                let _ = SetTimer(self.primary_hwnd, TIMER_FAST, 120, None);
-                let _ = SetTimer(self.primary_hwnd, TIMER_SLOW, 1000, None);
-            }
-        }
     }
 
     fn apply_native_taskbar_and_work_area(&mut self) {
+        if self.docks.is_empty() {
+            return;
+        }
         let covered: Vec<String> = self.docks.iter().map(|d| d.monitor.device_name.clone()).collect();
         // Always keep Windows taskbar hidden while NovaBar is active
         self.native_taskbar.set_native_taskbar_hidden(true, &covered);
@@ -525,20 +625,20 @@ impl AppController {
             return;
         }
         if enable {
-            if !self.primary_hwnd.is_invalid() {
+            if !self.controller_hwnd.is_invalid() {
                 unsafe {
                     if !self.high_res_timer_on {
                         timeBeginPeriod(1);
                         self.high_res_timer_on = true;
                     }
-                    let _ = SetTimer(self.primary_hwnd, TIMER_ANIM, 8, None);
+                    let _ = SetTimer(self.controller_hwnd, TIMER_ANIM, 8, None);
                 }
                 self.anim_timer_active = true;
             }
         } else {
             unsafe {
-                if !self.primary_hwnd.is_invalid() {
-                    let _ = KillTimer(self.primary_hwnd, TIMER_ANIM);
+                if !self.controller_hwnd.is_invalid() {
+                    let _ = KillTimer(self.controller_hwnd, TIMER_ANIM);
                 }
                 if self.high_res_timer_on {
                     timeEndPeriod(1);
@@ -554,17 +654,17 @@ impl AppController {
             return;
         }
         if enable {
-            if !self.primary_hwnd.is_invalid() {
+            if !self.controller_hwnd.is_invalid() {
                 unsafe {
-                    let _ = SetTimer(self.primary_hwnd, TIMER_EQ, 36, None);
+                    let _ = SetTimer(self.controller_hwnd, TIMER_EQ, 36, None);
                 }
                 self.last_eq_tick = std::time::Instant::now();
                 self.eq_timer_active = true;
             }
         } else {
-            if !self.primary_hwnd.is_invalid() {
+            if !self.controller_hwnd.is_invalid() {
                 unsafe {
-                    let _ = KillTimer(self.primary_hwnd, TIMER_EQ);
+                    let _ = KillTimer(self.controller_hwnd, TIMER_EQ);
                 }
             }
             self.eq_timer_active = false;
@@ -590,14 +690,14 @@ impl AppController {
     }
 
     fn sync_spotlight_hotkey(&self) {
-        if self.primary_hwnd.is_invalid() {
+        if self.controller_hwnd.is_invalid() {
             return;
         }
         unsafe {
-            let _ = UnregisterHotKey(self.primary_hwnd, HK_SPOTLIGHT);
+            let _ = UnregisterHotKey(self.controller_hwnd, HK_SPOTLIGHT);
             if self.cfg.enable_spotlight {
                 let ok = RegisterHotKey(
-                    self.primary_hwnd,
+                    self.controller_hwnd,
                     HK_SPOTLIGHT,
                     HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
                     0x20,
@@ -605,7 +705,7 @@ impl AppController {
                 .is_ok();
                 if !ok {
                     let _ = RegisterHotKey(
-                        self.primary_hwnd,
+                        self.controller_hwnd,
                         HK_SPOTLIGHT,
                         HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
                         'K' as u32,
@@ -746,7 +846,7 @@ impl AppController {
 
     fn on_timer_anim(&mut self) {
         if self.genie.is_animating() {
-            self.genie.tick(&self.gfx);
+            self.genie.tick();
         }
         if self.context_menu.is_visible_or_animating() {
             self.context_menu.tick_and_render(&self.gfx, &self.cfg);
@@ -874,6 +974,15 @@ impl AppController {
     fn on_timer_fast(&mut self) {
         self.fast_tick_count += 1;
 
+        // Instant GPU device-lost recovery (<120ms) if Present/EndDraw/Commit hit DXGI_ERROR_DEVICE_REMOVED
+        if surface::take_device_lost() {
+            self.recover_gpu_and_rebuild(true);
+            return;
+        }
+        if self.docks.is_empty() {
+            return;
+        }
+
         // Instant fullscreen reaction happens via WindowTrackerService::take_dirty() below;
         // 600ms backstop catches borderless window resize transitions with near-zero idle CPU!
         if self.fast_tick_count % 5 == 0 {
@@ -888,7 +997,7 @@ impl AppController {
         }
 
         if PIN_FOLDER_DIRTY.swap(false, Ordering::Relaxed) {
-            if config::sync_windows_pinned_apps(&mut self.cfg) {
+            if config::sync_windows_pinned_apps_live(&mut self.cfg, &mut self.last_windows_pin_keys) {
                 let _ = config::save_config(&self.cfg);
                 self.items = self.window_tracker.build_combined_items(&self.cfg);
                 self.render_all_docks();
@@ -929,6 +1038,15 @@ impl AppController {
 
     fn on_timer_slow(&mut self) {
         self.slow_tick_count += 1;
+
+        // Self-healing GPU / display-driver recovery (checks even while fullscreen or docks empty!)
+        if self.docks.is_empty() || surface::take_device_lost() || self.gfx.is_device_lost() {
+            self.recover_gpu_and_rebuild(true);
+            if self.docks.is_empty() {
+                return;
+            }
+        }
+
         if self.slow_tick_count == 3 {
             win32::trim_working_set();
         }
@@ -976,6 +1094,98 @@ impl AppController {
             self.render_all_docks();
         }
         self.ensure_anim_timer();
+    }
+
+    fn on_dock_drop_files(&mut self, dock_hwnd: HWND, hdrop: HDROP) {
+        let mut drop_pt = POINT::default();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        unsafe {
+            let _ = DragQueryPoint(hdrop, &mut drop_pt);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            for i in 0..count {
+                let needed = DragQueryFileW(hdrop, i, None);
+                if needed > 0 {
+                    let mut buf = vec![0u16; needed as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        let s = String::from_utf16_lossy(&buf[..got as usize]);
+                        if !s.trim().is_empty() {
+                            paths.push(PathBuf::from(s));
+                        }
+                    }
+                }
+            }
+            DragFinish(hdrop);
+        }
+        if paths.is_empty() {
+            return;
+        }
+
+        // Determine drop slot on the dock for natural left-to-right insertion
+        let (scale, drop_hit, drop_slot_idx) = if let Some(d) = self.docks.iter().find(|d| d.hwnd == dock_hwnd) {
+            let sc = d.monitor.dpi_scale;
+            let hit = d.hit_test_px(drop_pt.x, drop_pt.y).map(|(a, _)| a);
+            let cur_x_dip = drop_pt.x as f32 / sc;
+            let mut slot = self.items.len();
+            for hr in &d.hit_regions {
+                if let DockAction::TaskItem(idx) = hr.action {
+                    let mid = hr.rect.x + hr.rect.w * 0.5;
+                    if cur_x_dip < mid {
+                        slot = idx;
+                        break;
+                    }
+                }
+            }
+            (sc, hit, slot)
+        } else {
+            (1.0, None, self.items.len())
+        };
+        let _ = scale;
+
+        let mut pinned_any = false;
+        let mut insert_at = drop_slot_idx;
+
+        for p in paths {
+            if let Some(entry) = config::resolve_dropped_path(&p) {
+                let new_key =
+                    config::canonical_pin_key(&entry.executable_path, &entry.arguments, &entry.name);
+                if let Some(existing) = self.cfg.pinned_apps.iter_mut().find(|pin| {
+                    config::canonical_pin_key(&pin.executable_path, &pin.arguments, &pin.name)
+                        == new_key
+                }) {
+                    existing.name = entry.name;
+                    existing.executable_path = entry.executable_path;
+                    existing.arguments = entry.arguments;
+                    existing.working_directory = entry.working_directory;
+                } else {
+                    self.cfg.pinned_apps.push(entry);
+                }
+
+                // Place at the exact dropped slot in custom_item_order
+                let mut order: Vec<String> = self.items.iter().map(|it| it.key.clone()).collect();
+                order.retain(|k| !k.eq_ignore_ascii_case(&new_key));
+                let pos = insert_at.min(order.len());
+                order.insert(pos, new_key);
+                insert_at = pos + 1;
+                self.cfg.custom_item_order = order;
+                pinned_any = true;
+            } else if let Some(DockAction::TaskItem(idx)) = drop_hit {
+                // Dropping a regular file directly on an app icon opens it with that app
+                if let Some(it) = self.items.get(idx) {
+                    if !it.executable_path.is_empty() {
+                        let arg = format!("\"{}\"", p.to_string_lossy());
+                        win32::shell_execute(&it.executable_path, &arg, &it.working_directory);
+                    }
+                }
+            }
+        }
+
+        if pinned_any {
+            let _ = config::save_config(&self.cfg);
+            self.items = self.window_tracker.build_combined_items(&self.cfg);
+            self.render_all_docks();
+            self.ensure_anim_timer();
+        }
     }
 
     fn on_dock_mouse_down_left(&mut self, dock_hwnd: HWND, x_px: i32, y_px: i32) {
@@ -1108,8 +1318,6 @@ impl AppController {
 
         let Some((act, rect)) = hit else { return };
         let (anchor_x, anchor_y) = self.docks[dock_idx].dip_rect_to_anchor_px(rect, &self.cfg);
-        let (center_x, center_y) = self.docks[dock_idx].dip_rect_to_screen_center_px(rect);
-        let dock_dev = self.docks[dock_idx].monitor.device_name.clone();
 
         match act {
             DockAction::Start => {
@@ -1174,16 +1382,22 @@ impl AppController {
                 self.preview.destroy_immediately();
                 let Some(item) = self.items.get(idx).cloned() else { return };
                 if button == 0 {
-                    if let Some(hwnd) = item.primary_hwnd() {
-                        if WindowTrackerService::is_window_currently_foreground(hwnd) {
-                            self.genie.play_minimize(&self.gfx, &self.cfg, hwnd, &dock_dev, center_x, center_y);
-                        } else if win32::is_minimized(hwnd) {
-                            self.genie.play_restore(&self.gfx, &self.cfg, hwnd, &dock_dev, center_x, center_y);
-                            WindowTrackerService::set_last_external_fg(hwnd);
+                    let active_win = item
+                        .windows
+                        .iter()
+                        .find(|w| WindowTrackerService::is_window_currently_foreground(w.hwnd))
+                        .map(|w| w.hwnd);
+                    if let Some(fg_hwnd) = active_win {
+                        self.genie.play_minimize(&self.cfg, fg_hwnd);
+                        WindowTrackerService::mark_dirty();
+                        self.ensure_anim_timer();
+                    } else if let Some(hwnd) = item.primary_hwnd() {
+                        if win32::is_minimized(hwnd) {
+                            self.genie.play_restore(&self.cfg, hwnd);
                         } else {
-                            win32::restore_and_focus_window(hwnd);
-                            WindowTrackerService::set_last_external_fg(hwnd);
+                            self.genie.play_switch(&self.cfg, hwnd);
                         }
+                        WindowTrackerService::set_last_external_fg(hwnd);
                         WindowTrackerService::mark_dirty();
                         self.ensure_anim_timer();
                     } else if !item.executable_path.is_empty() {
@@ -1195,64 +1409,56 @@ impl AppController {
                     let tr = self.cfg.is_tr();
                     self.flyout.destroy_immediately();
                     let mut menu = Vec::new();
-                    if let Some(hwnd) = item.primary_hwnd() {
-                        menu.push(ContextMenuItem::item(
-                            t(tr, "Focus Window", "Pencereye Odaklan"),
-                            "\u{E8A7}",
-                            ContextMenuAction::LaunchOrFocus {
-                                exe: item.executable_path.clone(),
-                                args: item.arguments.clone(),
-                                wd: item.working_directory.clone(),
-                                hwnd: Some(hwnd.0 as isize),
-                            },
-                        ));
-                        menu.push(ContextMenuItem::item(
-                            t(tr, "Open New Window", "Yeni Pencere Aç"),
-                            "\u{E710}",
-                            ContextMenuAction::NewWindow {
-                                exe: item.executable_path.clone(),
-                                args: item.arguments.clone(),
-                                wd: item.working_directory.clone(),
-                            },
-                        ));
-                        menu.push(ContextMenuItem::item(
-                            t(tr, "Minimize", "Simge Durumuna Küçült"),
-                            "\u{E921}",
-                            ContextMenuAction::MinimizeWindow(hwnd.0 as isize),
-                        ));
-                        menu.push(ContextMenuItem::item(
-                            if win32::is_maximized(hwnd) {
-                                t(tr, "Restore Size", "Önceki Boyut")
+
+                    // 1. Native Windows Jump List for ANY app (Tasks, Pinned, Recent, Custom Categories)
+                    let jl_sections = jumplist::load_jumplist_for_item(&item, tr);
+                    for (sec_i, sec) in jl_sections.into_iter().enumerate() {
+                        if sec_i > 0 {
+                            menu.push(ContextMenuItem::separator());
+                        }
+                        if !sec.title.trim().is_empty() {
+                            menu.push(ContextMenuItem::header(sec.title));
+                        }
+                        for entry in sec.items {
+                            if entry.is_separator {
+                                menu.push(ContextMenuItem::separator());
                             } else {
-                                t(tr, "Maximize", "Ekranı Kapla")
-                            },
-                            "\u{E922}",
-                            ContextMenuAction::MaximizeRestoreWindow(hwnd.0 as isize),
-                        ));
-                    } else {
-                        let launch_lbl = if tr {
-                            format!("{} Başlat", item.app_name)
-                        } else {
-                            format!("Launch {}", item.app_name)
-                        };
-                        menu.push(ContextMenuItem::item(
-                            launch_lbl,
-                            "\u{E768}",
-                            ContextMenuAction::NewWindow {
-                                exe: item.executable_path.clone(),
-                                args: item.arguments.clone(),
-                                wd: item.working_directory.clone(),
-                            },
-                        ));
+                                menu.push(ContextMenuItem::item_with_icon(
+                                    entry.title,
+                                    "\u{E8A7}",
+                                    entry.icon,
+                                    ContextMenuAction::RunJumpListItem {
+                                        exe: entry.target_path,
+                                        args: entry.arguments,
+                                        wd: entry.working_dir,
+                                        pidl: entry.pidl_bytes,
+                                    },
+                                ));
+                            }
+                        }
                     }
 
-                    menu.push(ContextMenuItem::separator());
+                    if !menu.is_empty() {
+                        menu.push(ContextMenuItem::separator());
+                    }
+
+                    // 2. Standard Windows Taskbar Footer: <App Name>, Pin/Unpin, Close window(s)
                     if !item.executable_path.is_empty() {
+                        menu.push(ContextMenuItem::item_with_icon(
+                            item.app_name.clone(),
+                            "\u{E768}",
+                            item.icon.clone(),
+                            ContextMenuAction::NewWindow {
+                                exe: item.executable_path.clone(),
+                                args: item.arguments.clone(),
+                                wd: item.working_directory.clone(),
+                            },
+                        ));
                         menu.push(ContextMenuItem::item(
                             if item.is_pinned {
-                                t(tr, "Unpin from Dock", "Dock'tan Sabitlemeyi Kaldır")
+                                t(tr, "Unpin from taskbar", "Görev çubuğundan kaldır")
                             } else {
-                                t(tr, "Pin to Dock", "Dock'a Sabitle")
+                                t(tr, "Pin to taskbar", "Görev çubuğuna sabitle")
                             },
                             if item.is_pinned { "\u{E77A}" } else { "\u{E718}" },
                             ContextMenuAction::TogglePin {
@@ -1266,12 +1472,17 @@ impl AppController {
                         ));
                     }
 
-                    if let Some(hwnd) = item.primary_hwnd() {
-                        menu.push(ContextMenuItem::separator());
+                    if !item.windows.is_empty() {
+                        let hwnds: Vec<isize> = item.windows.iter().map(|w| w.hwnd.0 as isize).collect();
+                        let close_lbl = if hwnds.len() > 1 {
+                            t(tr, "Close all windows", "Tüm pencereleri kapat")
+                        } else {
+                            t(tr, "Close window", "Pencereyi kapat")
+                        };
                         menu.push(ContextMenuItem::danger(
-                            t(tr, "Close Window", "Pencereyi Kapat"),
+                            close_lbl,
                             "\u{E8BB}",
-                            ContextMenuAction::CloseWindow(hwnd.0 as isize),
+                            ContextMenuAction::CloseAllWindows(hwnds),
                         ));
                     }
 
@@ -1295,25 +1506,48 @@ impl AppController {
             ContextMenuAction::NewWindow { exe, args, wd } => {
                 win32::shell_execute(&exe, &args, &wd);
             }
+            ContextMenuAction::RunJumpListItem { exe, args, wd, pidl } => {
+                jumplist::launch_jumplist_entry(&exe, &args, &wd, &pidl);
+            }
             ContextMenuAction::TogglePin { name, exe, args, wd, is_pinned, .. } => {
+                let target_key = config::canonical_pin_key(&exe, &args, &name);
                 if is_pinned {
-                    self.cfg.pinned_apps.retain(|p| !p.executable_path.eq_ignore_ascii_case(&exe));
+                    let was_win_sync = self.cfg.pinned_apps.iter().any(|p| {
+                        p.from_windows_sync
+                            && (config::canonical_pin_key(&p.executable_path, &p.arguments, &p.name)
+                                == target_key
+                                || p.executable_path.eq_ignore_ascii_case(&exe))
+                    });
+                    self.cfg.pinned_apps.retain(|p| {
+                        config::canonical_pin_key(&p.executable_path, &p.arguments, &p.name)
+                            != target_key
+                            && !p.executable_path.eq_ignore_ascii_case(&exe)
+                    });
+                    if was_win_sync {
+                        config::unpin_from_windows_taskbar_async(exe, args, name);
+                    }
                 } else if !exe.is_empty() {
-                    self.cfg.pinned_apps.push(make_pinned_entry_from_item(&TaskbarItem {
-                        key: String::new(),
-                        app_name: name,
-                        title: String::new(),
-                        executable_path: exe,
-                        arguments: args,
-                        working_directory: wd,
-                        process_name: String::new(),
-                        windows: Vec::new(),
-                        icon: None,
-                        is_active: false,
-                        is_running: false,
-                        is_pinned: true,
-                        is_minimized: false,
-                    }));
+                    let already = self.cfg.pinned_apps.iter().any(|p| {
+                        config::canonical_pin_key(&p.executable_path, &p.arguments, &p.name)
+                            == target_key
+                    });
+                    if !already {
+                        self.cfg.pinned_apps.push(make_pinned_entry_from_item(&TaskbarItem {
+                            key: String::new(),
+                            app_name: name,
+                            title: String::new(),
+                            executable_path: exe,
+                            arguments: args,
+                            working_directory: wd,
+                            process_name: String::new(),
+                            windows: Vec::new(),
+                            icon: None,
+                            is_active: false,
+                            is_running: false,
+                            is_pinned: true,
+                            is_minimized: false,
+                        }));
+                    }
                 }
                 self.save_config_and_apply(false);
             }
@@ -1325,6 +1559,12 @@ impl AppController {
             }
             ContextMenuAction::CloseWindow(raw) => {
                 win32::close_window(HWND(raw as *mut c_void));
+                WindowTrackerService::mark_dirty();
+            }
+            ContextMenuAction::CloseAllWindows(hwnds) => {
+                for raw in hwnds {
+                    win32::close_window(HWND(raw as *mut c_void));
+                }
                 WindowTrackerService::mark_dirty();
             }
             ContextMenuAction::OpenSettings => {
@@ -1670,6 +1910,19 @@ impl Drop for AppController {
     fn drop(&mut self) {
         self.set_anim_timer(false);
         self.set_eq_timer(false);
+        if !self.controller_hwnd.is_invalid() {
+            unsafe {
+                let _ = DeregisterShellHookWindow(self.controller_hwnd);
+                let _ = UnregisterHotKey(self.controller_hwnd, HK_TOGGLE_BAR);
+                let _ = UnregisterHotKey(self.controller_hwnd, HK_OPEN_SETTINGS);
+                let _ = UnregisterHotKey(self.controller_hwnd, HK_EXIT_RESTORE);
+                let _ = UnregisterHotKey(self.controller_hwnd, HK_SPOTLIGHT);
+                let _ = KillTimer(self.controller_hwnd, TIMER_FAST);
+                let _ = KillTimer(self.controller_hwnd, TIMER_SLOW);
+                let _ = DestroyWindow(self.controller_hwnd);
+            }
+            self.controller_hwnd = HWND::default();
+        }
         WORKER_STOP.store(true, Ordering::Relaxed);
     }
 }
@@ -1742,6 +1995,123 @@ pub fn run() {
     });
 }
 
+unsafe extern "system" fn controller_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        controller_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn controller_wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_QUERYENDSESSION | WM_ENDSESSION => {
+            with_app(|app| app.native_taskbar.restore_windows_taskbar());
+            return LRESULT(1);
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|app| {
+                app.recover_gpu_and_rebuild(true);
+            });
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST => {
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                with_app(|app| {
+                    if app.docks.is_empty() || app.gfx.is_device_lost() {
+                        app.recover_gpu_and_rebuild(true);
+                    }
+                });
+            }
+            return LRESULT(1);
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            with_app(|app| match id {
+                HK_TOGGLE_BAR => {
+                    app.manual_hidden = !app.manual_hidden;
+                    app.apply_fullscreen_visibility();
+                    app.apply_native_taskbar_and_work_area();
+                }
+                HK_OPEN_SETTINGS => {
+                    app.settings.open(&app.gfx, &app.cfg);
+                    app.ensure_anim_timer();
+                }
+                HK_EXIT_RESTORE => {
+                    app.set_anim_timer(false);
+                    app.set_eq_timer(false);
+                    WORKER_STOP.store(true, Ordering::Relaxed);
+                    app.native_taskbar.restore_windows_taskbar();
+                    PostQuitMessage(0);
+                }
+                HK_SPOTLIGHT => {
+                    app.open_spotlight_safe();
+                }
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            with_app(|app| match id {
+                TIMER_ANIM => app.on_timer_anim(),
+                TIMER_FAST => app.on_timer_fast(),
+                TIMER_SLOW => app.on_timer_slow(),
+                TIMER_EQ => app.on_timer_eq(),
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        _ => {
+            let handled = with_app(|app| {
+                if msg == app.shell_hook_msg {
+                    let code = wparam.0 as u32;
+                    if code == HSHELL_WINDOWDESTROYED && lparam.0 != 0 {
+                        crate::win32::icons::prune_hwnd_icon_cache(HWND(lparam.0 as *mut c_void));
+                    }
+                    if matches!(
+                        code,
+                        HSHELL_WINDOWCREATED
+                            | HSHELL_WINDOWDESTROYED
+                            | HSHELL_WINDOWACTIVATED
+                            | HSHELL_RUDEAPPACTIVATED
+                            | HSHELL_REDRAW
+                            | HSHELL_FLASH
+                    ) {
+                        WindowTrackerService::mark_dirty();
+                    }
+                    return true;
+                }
+                if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
+                    // Explorer restarted (common after GPU driver install or Windows Update!)
+                    if app.docks.is_empty() || app.gfx.is_device_lost() {
+                        app.recover_gpu_and_rebuild(true);
+                    } else {
+                        app.apply_native_taskbar_and_work_area();
+                        app.render_all_docks();
+                    }
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if handled {
+                return LRESULT(0);
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dock_wnd_proc_inner(hwnd, msg, wparam, lparam)
@@ -1757,13 +2127,10 @@ unsafe fn dock_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             return LRESULT(1);
         }
         WM_DISPLAYCHANGE => {
-            with_app(|app| {
-                app.rebuild_docks();
-                app.fullscreen.evaluate(&app.cfg);
-                app.apply_fullscreen_visibility();
-                app.apply_native_taskbar_and_work_area();
-                app.render_all_docks();
-            });
+            return LRESULT(0);
+        }
+        WM_DROPFILES => {
+            with_app(|app| app.on_dock_drop_files(hwnd, HDROP(wparam.0 as *mut c_void)));
             return LRESULT(0);
         }
         WM_HOTKEY => {

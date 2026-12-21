@@ -17,9 +17,11 @@ use crate::win32::radios::{BatteryInfo, NetworkInfo};
 use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE,
+    ChangeWindowMessageFilterEx, DestroyWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
+    MSGFLT_ALLOW, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DROPFILES,
 };
 
 pub const DOCK_CLASS: &str = "NovaBar_Dock_Rust";
@@ -109,9 +111,20 @@ impl DockWindow {
         let y_px = if cfg.position == BarPosition::Top { b.top } else { b.bottom - h_px };
 
         let hwnd = create_dcomp_popup(DOCK_CLASS, "NovaBar", b.left, y_px, w_px, h_px, false)?;
-        let surface = DCompSurface::new(gfx, hwnd, w_px as u32, h_px as u32, monitor.dpi_scale).ok()?;
+        let surface = match DCompSurface::new(gfx, hwnd, w_px as u32, h_px as u32, monitor.dpi_scale) {
+            Ok(s) => s,
+            Err(_) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return None;
+            }
+        };
 
         unsafe {
+            DragAcceptFiles(hwnd, true);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, None); // WM_COPYGLOBALDATA
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
@@ -386,7 +399,10 @@ impl DockWindow {
             };
             let in_pill_x = local_x >= self.pill_rect_dip.x - 10.0
                 && local_x <= self.pill_rect_dip.x + self.pill_rect_dip.w + 10.0;
-            if at_edge && in_pill_x {
+            // While dragging a file from File Explorer with LMB held down, allow edge reveal across the whole dock width!
+            let dragging_external =
+                unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if at_edge && (in_pill_x || dragging_external) {
                 self.mouse_leave_since = None;
                 self.set_revealed(true);
             }

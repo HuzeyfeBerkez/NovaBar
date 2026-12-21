@@ -47,6 +47,32 @@ pub fn register_window_class(
     }
 }
 
+/// Creates a tiny hidden top-level Win32 controller window with zero GPU/DirectComposition resources.
+/// Never destroyed across monitor or GPU driver resets, so it permanently receives broadcast messages
+/// (`WM_DISPLAYCHANGE`, `TaskbarCreated`, `WM_POWERBROADCAST`), hotkeys, `SHELLHOOK`, and timers!
+pub fn create_controller_window(class_name: &str) -> Option<HWND> {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls = to_wide(class_name);
+        let ttl = to_wide("NovaBar_Controller");
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(ttl.as_ptr()),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .ok()
+    }
+}
+
 pub fn create_dcomp_popup(
     class_name: &str,
     title: &str,

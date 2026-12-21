@@ -139,6 +139,20 @@ impl GfxContext {
         &self.glyph_font_name
     }
 
+    /// Returns true if the GPU driver was reset/updated (e.g. NVIDIA/AMD driver install,
+    /// Win+Ctrl+Shift+B, TDR) or DWM invalidated the DirectComposition device.
+    pub fn is_device_lost(&self) -> bool {
+        unsafe {
+            if self.d3d_device.GetDeviceRemovedReason().is_err() {
+                return true;
+            }
+            match self.dcomp.CheckDeviceState() {
+                Ok(valid) => !valid.as_bool(),
+                Err(_) => true,
+            }
+        }
+    }
+
     pub fn text_format(
         &self,
         family: &str,

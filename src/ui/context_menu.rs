@@ -2,11 +2,13 @@ use crate::config::{to_wide, TaskbarConfig};
 use crate::gfx::d2d::{GfxContext, HAlign, VAlign, Weight};
 use crate::gfx::surface::DCompSurface;
 use crate::gfx::theme::{
-    draw_glyph, draw_liquid_glass_panel, draw_text, ease_out_quart, fill_rounded_rect, RectF, Rgba,
-    ThemePalette,
+    draw_cached_icon_bitmap, draw_glyph, draw_liquid_glass_panel, draw_text, ease_out_quart,
+    fill_rounded_rect, RectF, Rgba, ThemePalette,
 };
 use crate::ui::{create_dcomp_popup, register_window_class, HitRegion};
 use crate::win32;
+use crate::win32::icons::IconBitmap;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -25,10 +27,12 @@ pub const CTX_MENU_CLASS: &str = "NovaBar_CtxMenu_Rust";
 pub enum ContextMenuAction {
     LaunchOrFocus { exe: String, args: String, wd: String, hwnd: Option<isize> },
     NewWindow { exe: String, args: String, wd: String },
+    RunJumpListItem { exe: String, args: String, wd: String, pidl: Vec<u8> },
     TogglePin { key: String, name: String, exe: String, args: String, wd: String, is_pinned: bool },
     MinimizeWindow(isize),
     MaximizeRestoreWindow(isize),
     CloseWindow(isize),
+    CloseAllWindows(Vec<isize>),
     OpenSettings,
     ToggleAutoHide,
     ExitApp,
@@ -41,8 +45,10 @@ pub enum ContextMenuAction {
 pub struct ContextMenuItem {
     pub label: String,
     pub glyph: String,
+    pub icon: Option<Arc<IconBitmap>>,
     pub is_danger: bool,
     pub is_separator: bool,
+    pub is_header: bool,
     pub action: Option<ContextMenuAction>,
 }
 
@@ -51,9 +57,40 @@ impl ContextMenuItem {
         Self {
             label: label.into(),
             glyph: glyph.into(),
+            icon: None,
             is_danger: false,
             is_separator: false,
+            is_header: false,
             action: Some(action),
+        }
+    }
+
+    pub fn item_with_icon(
+        label: impl Into<String>,
+        glyph: impl Into<String>,
+        icon: Option<Arc<IconBitmap>>,
+        action: ContextMenuAction,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            glyph: glyph.into(),
+            icon,
+            is_danger: false,
+            is_separator: false,
+            is_header: false,
+            action: Some(action),
+        }
+    }
+
+    pub fn header(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            glyph: String::new(),
+            icon: None,
+            is_danger: false,
+            is_separator: false,
+            is_header: true,
+            action: None,
         }
     }
 
@@ -61,8 +98,10 @@ impl ContextMenuItem {
         Self {
             label: label.into(),
             glyph: glyph.into(),
+            icon: None,
             is_danger: true,
             is_separator: false,
+            is_header: false,
             action: Some(action),
         }
     }
@@ -71,8 +110,10 @@ impl ContextMenuItem {
         Self {
             label: String::new(),
             glyph: String::new(),
+            icon: None,
             is_danger: false,
             is_separator: true,
+            is_header: false,
             action: None,
         }
     }
@@ -152,10 +193,17 @@ impl GlassContextMenu {
 
         // Calculate compact Liquid Glass menu size in DIPs
         let pad = 10.0f32;
-        let width_dip = 228.0f32;
+        let has_headers = items.iter().any(|i| i.is_header);
+        let width_dip = if has_headers { 256.0f32 } else { 228.0f32 };
         let mut content_h = 12.0f32;
         for it in &items {
-            content_h += if it.is_separator { 9.0 } else { 32.0 };
+            content_h += if it.is_separator {
+                9.0
+            } else if it.is_header {
+                22.0
+            } else {
+                32.0
+            };
         }
         let total_w_dip = width_dip + pad * 2.0;
         let total_h_dip = content_h + pad * 2.0;
@@ -359,6 +407,23 @@ impl GlassContextMenu {
                 cy += 9.0;
                 continue;
             }
+            if it.is_header {
+                draw_text(
+                    &surf.dc,
+                    gfx,
+                    &it.label,
+                    RectF::new(panel.x + 14.0, cy + 2.0, panel.w - 28.0, 18.0),
+                    pal.text.scale_alpha(0.58 * op),
+                    &pal.font_family,
+                    11.0,
+                    Weight::SemiBold,
+                    HAlign::Left,
+                    VAlign::Center,
+                    false,
+                );
+                cy += 22.0;
+                continue;
+            }
             let row = RectF::new(panel.x + 6.0, cy, panel.w - 12.0, 30.0);
             let hovered = self.hover_idx == Some(idx);
             if hovered {
@@ -376,14 +441,19 @@ impl GlassContextMenu {
                 pal.text.scale_alpha(op)
             };
 
-            draw_glyph(
-                &surf.dc,
-                gfx,
-                &it.glyph,
-                RectF::new(row.x + 8.0, row.y, 20.0, row.h),
-                fg,
-                13.0,
-            );
+            if let Some(ref bmp) = it.icon {
+                let ico_r = RectF::new(row.x + 10.0, row.y + (row.h - 16.0) * 0.5, 16.0, 16.0);
+                draw_cached_icon_bitmap(surf, bmp, ico_r, op);
+            } else {
+                draw_glyph(
+                    &surf.dc,
+                    gfx,
+                    &it.glyph,
+                    RectF::new(row.x + 8.0, row.y, 20.0, row.h),
+                    fg,
+                    13.0,
+                );
+            }
             draw_text(
                 &surf.dc,
                 gfx,

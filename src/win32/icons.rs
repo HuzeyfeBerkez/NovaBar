@@ -4,12 +4,15 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, DI_NORMAL,
     GCLP_HICON, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
@@ -149,6 +152,10 @@ pub fn extract_file_icon(path: &str) -> Option<IconBitmap> {
     if path.trim().is_empty() {
         return None;
     }
+    // Packaged Store / UWP apps (`shell:AppsFolder\<AUMID>`) use IShellItemImageFactory
+    if path.to_ascii_lowercase().starts_with("shell:") {
+        return extract_shell_item_icon(path);
+    }
     unsafe {
         let wide = to_wide(path);
         let mut shfi = SHFILEINFOW::default();
@@ -162,10 +169,105 @@ pub fn extract_file_icon(path: &str) -> Option<IconBitmap> {
         if res != 0 && !shfi.hIcon.is_invalid() {
             let bmp = hicon_to_bitmap(shfi.hIcon);
             let _ = DestroyIcon(shfi.hIcon);
-            return bmp;
+            if bmp.is_some() {
+                return bmp;
+            }
         }
     }
-    None
+    extract_shell_item_icon(path)
+}
+
+fn extract_shell_item_icon(parsing_name: &str) -> Option<IconBitmap> {
+    unsafe {
+        let wide = to_wide(parsing_name);
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let sz = SIZE { cx: 64, cy: 64 };
+        let hbmp = factory
+            .GetImage(sz, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT)
+            .or_else(|_| factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK))
+            .ok()?;
+        let out = hbitmap_to_bitmap(hbmp);
+        let _ = DeleteObject(hbmp);
+        out
+    }
+}
+
+fn hbitmap_to_bitmap(hbmp: HBITMAP) -> Option<IconBitmap> {
+    if hbmp.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut bm = BITMAP::default();
+        if GetObjectW(hbmp, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0
+        {
+            return None;
+        }
+        let width = bm.bmWidth.clamp(16, 128);
+        let height = bm.bmHeight.abs().clamp(16, 128);
+
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let byte_len = (width * height * 4) as usize;
+        let mut pixels = vec![0u8; byte_len];
+        let rows = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr() as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(hdc);
+        if rows == 0 {
+            return None;
+        }
+
+        let mut any_alpha = false;
+        for chunk in pixels.chunks_exact(4) {
+            if chunk[3] != 0 {
+                any_alpha = true;
+                break;
+            }
+        }
+        if !any_alpha {
+            for chunk in pixels.chunks_exact_mut(4) {
+                if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
+                    chunk[3] = 255;
+                }
+            }
+        } else {
+            for chunk in pixels.chunks_exact_mut(4) {
+                let a = chunk[3] as u16;
+                if a < 255 {
+                    chunk[0] = ((chunk[0] as u16 * a) / 255) as u8;
+                    chunk[1] = ((chunk[1] as u16 * a) / 255) as u8;
+                    chunk[2] = ((chunk[2] as u16 * a) / 255) as u8;
+                }
+            }
+        }
+
+        Some(IconBitmap {
+            width: width as u32,
+            height: height as u32,
+            bgra: pixels,
+        })
+    }
 }
 
 pub fn hicon_to_bitmap(hicon: HICON) -> Option<IconBitmap> {

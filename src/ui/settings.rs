@@ -1042,7 +1042,7 @@ impl SettingsWindow {
         }
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Live Window Previews", "Canlı Pencere Önizleme"), t(tr, "Shows live window thumbnails when hovering dock icons", "Açık uygulama simgesi üzerinde canlı önizleme kartı"), "EnableWindowPreviews", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Quick Search (Win+Alt+Space)", "Hızlı Arama (Win+Alt+Space)"), t(tr, "Spotlight launcher (automatically disabled in fullscreen games)", "Spotlight arama çubuğu (tam ekran oyunlarda otomatik kapanır)"), "EnableSpotlight", true, op);
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Genie Window Animation", "Süpürge Pencere Animasyonu"), t(tr, "Smooth sweep animation when minimizing or restoring windows", "Küçültme ve büyütmede yumuşak süpürge efekti"), "EnableWindowGenieAnimation", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Window Slide & Fade Animation", "Pencere Kayma ve Solma Animasyonu"), t(tr, "Smooth slide and fade when minimizing or restoring windows", "Küçültme ve açılışta yumuşak kayma ve solma efekti"), "EnableWindowGenieAnimation", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Floating Media Panel", "Sağ Medya Paneli"), t(tr, "Shows playing media in a separate panel beside the dock", "Çalan müziği dock sağında ayrı cam panelde gösterir"), "ShowFloatingMediaPanel", false, op);
     }
 

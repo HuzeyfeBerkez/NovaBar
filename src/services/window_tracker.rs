@@ -21,6 +21,7 @@ pub struct WindowInfo {
     pub title: String,
     pub process_name: String,
     pub executable_path: String,
+    pub aumid: String,
     pub pid: u32,
     pub is_active: bool,
     pub is_minimized: bool,
@@ -78,7 +79,7 @@ unsafe extern "system" fn win_event_callback(
 pub struct WindowTrackerService {
     own_pid: u32,
     hooks: Vec<HWINEVENTHOOK>,
-    pid_cache: HashMap<u32, (String, String)>,
+    pid_cache: HashMap<u32, (String, String, String)>,
     first_seen_order: HashMap<isize, u64>,
     next_order_seq: u64,
     pub open_windows: Vec<WindowInfo>,
@@ -253,7 +254,7 @@ impl WindowTrackerService {
                 }
             }
 
-            let (exe_path, proc_name) = self.get_cached_proc_info(effective_pid);
+            let (exe_path, proc_name, aumid) = self.get_cached_proc_info(effective_pid);
             if proc_name.trim().is_empty() {
                 continue;
             }
@@ -283,6 +284,7 @@ impl WindowTrackerService {
                 title,
                 process_name: proc_name,
                 executable_path: exe_path,
+                aumid,
                 pid: effective_pid,
                 is_active,
                 is_minimized,
@@ -306,7 +308,7 @@ impl WindowTrackerService {
         self.open_windows = windows;
     }
 
-    fn get_cached_proc_info(&mut self, pid: u32) -> (String, String) {
+    fn get_cached_proc_info(&mut self, pid: u32) -> (String, String, String) {
         if let Some(c) = self.pid_cache.get(&pid) {
             return c.clone();
         }
@@ -320,10 +322,12 @@ impl WindowTrackerService {
         } else {
             String::new()
         };
+        let aumid = win32::get_process_aumid(pid);
         if !proc_name.is_empty() {
-            self.pid_cache.insert(pid, (exe_path.clone(), proc_name.clone()));
+            self.pid_cache
+                .insert(pid, (exe_path.clone(), proc_name.clone(), aumid.clone()));
         }
-        (exe_path, proc_name)
+        (exe_path, proc_name, aumid)
     }
 
     pub fn build_combined_items(&self, cfg: &TaskbarConfig) -> Vec<TaskbarItem> {
@@ -332,7 +336,11 @@ impl WindowTrackerService {
 
         // 1. Pinned apps first
         for pin in &cfg.pinned_apps {
-            let key = app_key_from_path(&pin.executable_path, &pin.name);
+            let key = crate::config::canonical_pin_key(
+                &pin.executable_path,
+                &pin.arguments,
+                &pin.name,
+            );
             let icon = pin
                 .custom_icon_path
                 .as_deref()
@@ -365,22 +373,66 @@ impl WindowTrackerService {
 
         // 2. Running windows
         for win in &self.open_windows {
-            let base_key = app_key_from_path(&win.executable_path, &win.process_name);
+            let base_key = crate::config::canonical_pin_key(
+                &win.executable_path,
+                "",
+                &win.process_name,
+            );
+            let aumid_key = if !win.aumid.is_empty() {
+                Some(format!("shell:appsfolder\\{}", win.aumid.to_lowercase()))
+            } else {
+                None
+            };
             let key = if cfg.group_same_app_windows {
                 base_key.clone()
             } else {
                 format!("{}#{}", base_key, win.hwnd.0 as isize)
             };
 
-            // Try matching existing pinned or grouped item
+            // Try matching existing pinned or grouped item (exact exe stem, Squirrel target, Store AUMID, or app name)
             let matched_idx = if cfg.combine_pinned_and_running {
-                index_by_key.get(&key).copied().or_else(|| {
-                    if cfg.group_same_app_windows {
-                        index_by_key.get(&base_key).copied()
-                    } else {
-                        None
-                    }
-                })
+                index_by_key
+                    .get(&key)
+                    .copied()
+                    .or_else(|| {
+                        if cfg.group_same_app_windows {
+                            index_by_key.get(&base_key).copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        aumid_key
+                            .as_ref()
+                            .and_then(|ak| index_by_key.get(ak).copied())
+                    })
+                    .or_else(|| {
+                        // Fallback for pinned shortcuts whose display name or folder matches the running app
+                        let win_norm = normalize_compact(&win.process_name);
+                        let win_dir = Path::new(&win.executable_path)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_lowercase());
+                        items.iter().position(|it| {
+                            if !it.is_pinned {
+                                return false;
+                            }
+                            let pin_norm = normalize_compact(&it.app_name);
+                            if !win_norm.is_empty() && pin_norm == win_norm {
+                                return true;
+                            }
+                            if let Some(ref wd) = win_dir {
+                                if let Some(pd) = Path::new(&it.executable_path)
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().to_lowercase())
+                                {
+                                    if !pd.is_empty() && pd == *wd && !win_norm.is_empty() && pin_norm.contains(&win_norm) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        })
+                    })
             } else {
                 index_by_key.get(&key).copied().filter(|&i| !items[i].is_pinned || items[i].is_running)
             };
@@ -474,6 +526,14 @@ pub fn normalize_proc_name(name: &str) -> String {
         .or_else(|| t.strip_suffix(".EXE"))
         .unwrap_or(t)
         .to_string()
+}
+
+fn normalize_compact(s: &str) -> String {
+    normalize_proc_name(s)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 pub fn app_key_from_path(exe_path: &str, fallback_name: &str) -> String {

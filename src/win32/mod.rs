@@ -9,7 +9,10 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
     MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
@@ -27,11 +30,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-    WM_CLOSE,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
+    SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WPF_RESTORETOMAXIMIZED,
 };
 
 #[derive(Debug, Clone)]
@@ -225,8 +228,48 @@ pub fn get_process_exe_path(pid: u32) -> String {
     }
 }
 
+/// Returns the packaged AppUserModelId (AUMID) for Store/UWP processes, or empty string for Win32 apps.
+pub fn get_process_aumid(pid: u32) -> String {
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut len: u32 = 260;
+        let mut buf = [0u16; 260];
+        let err = GetApplicationUserModelId(handle, &mut len, PWSTR(buf.as_mut_ptr()));
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if err.0 == 0 && len > 1 {
+            let n = (len as usize).saturating_sub(1).min(buf.len());
+            String::from_utf16_lossy(&buf[..n])
+        } else {
+            String::new()
+        }
+    }
+}
+
 pub fn shell_execute(file: &str, args: &str, dir: &str) {
     if file.trim().is_empty() {
+        return;
+    }
+    // Store/UWP apps pinned as `shell:AppsFolder\<AUMID>` launch most reliably via explorer.exe
+    if file.to_ascii_lowercase().starts_with("shell:") {
+        unsafe {
+            let verb = to_wide("open");
+            let exp = to_wide("explorer.exe");
+            let arg = to_wide(file);
+            let _ = ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(exp.as_ptr()),
+                PCWSTR(arg.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
         return;
     }
     unsafe {
@@ -330,6 +373,78 @@ pub fn close_window(hwnd: HWND) {
     if is_valid_window(hwnd) {
         unsafe {
             let _ = PostMessageW(hwnd, WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+    if !is_valid_window(hwnd) {
+        return;
+    }
+    unsafe {
+        let val: u32 = if disabled { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &val as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Brings an already-restored (non-minimized) window to the foreground cleanly without invoking ShowWindow.
+pub fn focus_window_no_restore(hwnd: HWND) {
+    if !is_valid_window(hwnd) {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(u32::MAX);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Estimates the restored screen bounds of a minimized window via `GetWindowPlacement`.
+pub fn get_restored_window_rect(hwnd: HWND) -> Option<(MonitorInfo, RECT)> {
+    if !is_valid_window(hwnd) {
+        return None;
+    }
+    unsafe {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_err() {
+            return None;
+        }
+        let nr = wp.rcNormalPosition;
+        let center = POINT {
+            x: (nr.left + nr.right) / 2,
+            y: (nr.top + nr.bottom) / 2,
+        };
+        let mon = monitor_from_point(center)
+            .or_else(|| monitor_from_hwnd(hwnd))
+            .or_else(primary_monitor)?;
+
+        let will_maximize = (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0
+            || wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        if will_maximize {
+            return Some((mon.clone(), mon.work_area));
+        }
+
+        // rcNormalPosition is in workspace coordinates; translate to screen coordinates
+        let dx = mon.work_area.left - mon.bounds.left;
+        let dy = mon.work_area.top - mon.bounds.top;
+        let r = RECT {
+            left: nr.left + dx,
+            top: nr.top + dy,
+            right: nr.right + dx,
+            bottom: nr.bottom + dy,
+        };
+        if r.right - r.left >= 80 && r.bottom - r.top >= 60 {
+            Some((mon, r))
+        } else {
+            None
         }
     }
 }

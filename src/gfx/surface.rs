@@ -3,8 +3,29 @@ use crate::gfx::theme::RectF;
 use crate::win32::icons::IconBitmap;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+static DEVICE_LOST_FLAG: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_device_lost() {
+    DEVICE_LOST_FLAG.store(true, Ordering::Relaxed);
+}
+
+pub fn take_device_lost() -> bool {
+    DEVICE_LOST_FLAG.swap(false, Ordering::Relaxed)
+}
+
+fn is_device_lost_hr(err: &windows::core::Error) -> bool {
+    let code = err.code().0 as u32;
+    // D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    // DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR, DCOMPOSITION surface/device lost
+    matches!(
+        code,
+        0x8899_000C | 0x887A_0005 | 0x887A_0007 | 0x887A_0006 | 0x887A_0020 | 0x8898_0406
+    )
+}
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
@@ -157,14 +178,23 @@ impl DCompSurface {
         unsafe {
             self.dc.SetTarget(None);
             self.target_bitmap = None;
-            let _ = self.swapchain.ResizeBuffers(
+            if let Err(e) = self.swapchain.ResizeBuffers(
                 2,
                 w,
                 h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-            );
-            let _ = self.bind_backbuffer();
+            ) {
+                if is_device_lost_hr(&e) {
+                    mark_device_lost();
+                }
+                return;
+            }
+            if let Err(e) = self.bind_backbuffer() {
+                if is_device_lost_hr(&e) {
+                    mark_device_lost();
+                }
+            }
         }
     }
 
@@ -349,6 +379,7 @@ impl DCompSurface {
 
     pub fn end_draw(&self, gfx: &GfxContext) {
         unsafe {
+            let mut end_res = Ok(());
             if let Some((sd, ang)) = self.active_blur.take() {
                 let _ = self.dc.EndDraw(None, None);
                 if let Some(ref target) = self.target_bitmap {
@@ -356,13 +387,32 @@ impl DCompSurface {
                     self.dc.BeginDraw();
                     self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
                     self.draw_blur_scratch_to_current_target(sd, ang);
-                    let _ = self.dc.EndDraw(None, None);
+                    end_res = self.dc.EndDraw(None, None);
                 }
             } else {
-                let _ = self.dc.EndDraw(None, None);
+                end_res = self.dc.EndDraw(None, None);
             }
-            let _ = self.swapchain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
-            let _ = gfx.dcomp.Commit();
+            if let Err(ref e) = end_res {
+                if is_device_lost_hr(e) {
+                    mark_device_lost();
+                    return;
+                }
+            }
+            let pres_hr = self
+                .swapchain
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            if pres_hr.is_err() {
+                let e = windows::core::Error::from(pres_hr);
+                if is_device_lost_hr(&e) {
+                    mark_device_lost();
+                    return;
+                }
+            }
+            if let Err(e) = gfx.dcomp.Commit() {
+                if is_device_lost_hr(&e) || gfx.is_device_lost() {
+                    mark_device_lost();
+                }
+            }
         }
     }
 
