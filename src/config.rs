@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -544,21 +544,46 @@ pub fn save_config(cfg: &TaskbarConfig) -> std::io::Result<()> {
 }
 
 pub fn apply_startup_registry(enable: bool) {
-    // 1. Zero-delay Windows Task Scheduler AtLogOn task (bypasses Explorer's 10s HKCU\Run StartupDelay!)
-    apply_instant_logon_task(enable);
-
-    // 2. Also keep HKCU\...\Run as lightweight fallback (single-instance mutex exits in <1ms if already launched by Task Scheduler)
+    // Standard HKCU\...\Run startup entry (read-before-write so we avoid redundant registry writes).
     unsafe {
         let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         let val_name = to_wide("NovaBar");
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
             if enable {
                 if let Ok(exe) = std::env::current_exe() {
                     let quoted = format!("\"{}\"", exe.to_string_lossy());
                     let wide = to_wide(&quoted);
-                    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                    let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
+                    let bytes =
+                        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+
+                    let mut existing = vec![0u8; 2048];
+                    let mut len = existing.len() as u32;
+                    let mut ty = REG_VALUE_TYPE::default();
+                    let already_matches = RegQueryValueExW(
+                        hkey,
+                        PCWSTR(val_name.as_ptr()),
+                        None,
+                        Some(&mut ty),
+                        Some(existing.as_mut_ptr()),
+                        Some(&mut len),
+                    )
+                    .is_ok()
+                        && ty == REG_SZ
+                        && &existing[..len as usize] == bytes;
+
+                    if !already_matches {
+                        let _ =
+                            RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
+                    }
                 }
             } else {
                 let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
@@ -566,107 +591,6 @@ pub fn apply_startup_registry(enable: bool) {
             let _ = RegCloseKey(hkey);
         }
     }
-}
-
-fn apply_instant_logon_task(enable: bool) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if !enable {
-        let _ = std::process::Command::new("schtasks.exe")
-            .args(["/Delete", "/TN", "NovaBarInstantStart", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        return;
-    }
-
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe_str = exe.to_string_lossy().to_string();
-    let work_dir = exe
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-    let user_id = if !domain.is_empty() && !user.is_empty() {
-        format!("{}\\{}", domain, user)
-    } else {
-        user
-    };
-
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>NovaBar Instant Logon Startup (Zero Delay)</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user_id}</UserId>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>{user_id}</UserId>
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>false</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>4</Priority>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe_esc}</Command>
-      <WorkingDirectory>{wd_esc}</WorkingDirectory>
-    </Exec>
-  </Actions>
-</Task>"#,
-        user_id = xml_escape(&user_id),
-        exe_esc = xml_escape(&exe_str),
-        wd_esc = xml_escape(&work_dir),
-    );
-
-    let tmp_xml = std::env::temp_dir().join("novabar_instant_task.xml");
-    // Write UTF-16LE with BOM as required by schtasks /XML
-    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
-    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
-    for u in xml.encode_utf16() {
-        utf16_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    if fs::write(&tmp_xml, &utf16_bytes).is_ok() {
-        let _ = std::process::Command::new("schtasks.exe")
-            .args([
-                "/Create",
-                "/TN",
-                "NovaBarInstantStart",
-                "/XML",
-                &tmp_xml.to_string_lossy(),
-                "/F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = fs::remove_file(&tmp_xml);
-    }
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 pub fn sync_windows_pinned_apps(cfg: &mut TaskbarConfig) -> bool {

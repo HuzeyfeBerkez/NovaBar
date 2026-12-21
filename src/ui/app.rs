@@ -169,8 +169,6 @@ impl AppController {
             let _ = config::save_config(&cfg);
         }
         let last_startup_reg = cfg.run_at_startup;
-        let startup_flag = cfg.run_at_startup;
-        std::thread::spawn(move || config::apply_startup_registry(startup_flag));
 
         DockWindow::register(dock_wnd_proc);
         let context_menu = GlassContextMenu::new(ctx_backdrop_proc, ctx_menu_proc);

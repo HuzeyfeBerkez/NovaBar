@@ -1007,7 +1007,7 @@ impl SettingsWindow {
             ],
             true, op,
         );
-        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Launch at Windows Startup", "Windows Başlangıcında Çalıştır"), t(tr, "Starts instantly at sign-in with zero delay", "Oturum açıldığında gecikmesiz başlar"), "RunAtStartup", true, op);
+        self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Launch at Windows Startup", "Windows Başlangıcında Çalıştır"), t(tr, "Starts automatically when Windows signs in", "Windows oturumu açıldığında otomatik başlar"), "RunAtStartup", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Show on All Monitors", "Tüm Monitörlerde Göster"), t(tr, "Independent dock on every connected display", "Çoklu monitörde her ekranda bağımsız dock"), "ShowOnAllMonitors", true, op);
         self.draw_group_toggle(dc, gfx, mp, cfg, x, y, w, t(tr, "Hide in Fullscreen", "Tam Ekranda Gizle"), t(tr, "Automatically hides during fullscreen games and videos", "Tam ekran oyun ve videolarda otomatik gizlenir"), "HideOnFullscreen", false, op);
         *y += 18.0;
